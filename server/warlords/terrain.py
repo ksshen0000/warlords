@@ -22,7 +22,7 @@ RW, RH = W // RC, H // RC   # 480 x 320 render grid
 NC = 8                      # navigation cell size
 NW, NH = W // NC, H // NC   # 240 x 160 nav grid
 INF = float("inf")
-CACHE_VERSION = 18  # bump whenever generation (geography, sites, kingdoms) changes
+CACHE_VERSION = 20  # bump whenever generation (geography, sites, kingdoms) changes
 
 _N8 = [(-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
        (-1, -1, 1.4142), (1, -1, 1.4142), (-1, 1, 1.4142), (1, 1, 1.4142)]
@@ -74,6 +74,8 @@ class Terrain:
         self.places: dict[str, tuple[float, float]] = {}   # place id -> pos (for flow fields)
         self.fords: list[list] = []           # [x, y, name, "ferry"|"bridge"] of each crossing of a great river
         self.ferry = array("H", [0]) * (NW * NH)   # nav cell -> 1 + index into fords of the ferry it belongs to
+        self.region = array("H", [0]) * (NW * NH)  # connected land (0 = impassable): who can reach whom at all
+        self.bank = array("H", [0]) * (NW * NH)    # the same with the great rivers' crossings shut: which side
         self.basin: tuple | None = None       # (cx, cy, rx, ry) in world units
         self._flow: dict[str, array] = {}
 
@@ -480,6 +482,7 @@ def _generate(seed: int) -> Terrain:
     _place_sites(t, rng)
     _build_roads(t)
     _slow_fords(t)
+    _label_land(t)
     return t
 
 
@@ -629,6 +632,47 @@ def _carve_rivers(t: Terrain) -> None:
                 if math.hypot((c % RW + 0.5) * RC - ox, (c // RW + 0.5) * RC - oy) <= reach:
                     t.river[c] = 4 if kind == "bridge" else 3     # still water on the map either way
             t.fords.append([round(ox, 1), round(oy, 1), str(f[2]) if len(f) > 2 else "", kind])
+
+
+def _components(t: Terrain, open_cell) -> array:
+    """Label the connected areas of the nav grid (8-neighbour moves, no slipping diagonally between two
+    blocked cells — as _astar and the flow fields move). Cells where open_cell(i) is False get 0."""
+    out = array("H", [0]) * (NW * NH)
+    n = 0
+    for s0 in range(NW * NH):
+        if out[s0] or not open_cell(s0):
+            continue
+        n += 1
+        out[s0] = n
+        stack = [s0]
+        while stack:
+            i = stack.pop()
+            cx, cy = i % NW, i // NW
+            for dx, dy, _w in _N8:
+                nx, ny = cx + dx, cy + dy
+                if not (0 <= nx < NW and 0 <= ny < NH):
+                    continue
+                j = ny * NW + nx
+                if out[j] or not open_cell(j):
+                    continue
+                if dx and dy and not open_cell(cy * NW + nx) and not open_cell(ny * NW + cx):
+                    continue
+                out[j] = n
+                stack.append(j)
+    return out
+
+
+def _label_land(t: Terrain) -> None:
+    """region: which land hangs together at all; bank: the same with the ferries and pontoon bridges shut —
+    i.e. which side of the Yellow River / the Yangtze a cell is on (movement.py: wait for boats only when
+    the way really goes across, not when a march along the bank brushes a ferry landing)."""
+    sp = t.speed
+    bridge = set()
+    for c in range(RW * RH):
+        if t.river[c] == 4:
+            bridge.add(int((c // RW) * RC // NC) * NW + int((c % RW) * RC // NC))
+    t.region = _components(t, lambda i: sp[i] > 0)
+    t.bank = _components(t, lambda i: sp[i] > 0 and not t.ferry[i] and i not in bridge)
 
 
 def _slow_fords(t: Terrain) -> None:

@@ -111,6 +111,8 @@ static func _act(a: Agent, b: Battle, dt: float) -> void:
 		if a.state == Agent.BLOCK:
 			a.stop_block()
 		return
+	if _brace(a, b):
+		return
 	_defend(a, b)
 	if tgt == null:
 		_idle_move(a, b)
@@ -320,9 +322,11 @@ static func _defend(a: Agent, b: Battle) -> void:
 		td = d
 	a.ai["threat"] = threat
 	if threat == null:
+		a.ai.erase("block_key")
+		if _shield_against_arrows(a, b):
+			return
 		if a.state == Agent.BLOCK:
 			a.stop_block()
-		a.ai.erase("block_key")
 		return
 	var key := "%d_%d" % [threat.get_instance_id(), int(threat.ai.get("swing_id", 0))]
 	if a.ai.get("block_key", "") != key:
@@ -337,13 +341,95 @@ static func _defend(a: Agent, b: Battle) -> void:
 		a.ai["block_at"] = b.time + maxf(0.05, b.rules.num("ai", "reaction", 0.22) + b.rules.num("ai", "reaction_per_tier", -0.03) * a.tier()
 			+ b.ai_skill("reaction"))
 		a.ai["block_wrong"] = randi() % 4
-	if not bool(a.ai.get("block_ok", false)) or b.time < float(a.ai.get("block_at", 0.0)):
+	if b.time < float(a.ai.get("block_at", 0.0)):
+		return
+	if not bool(a.ai.get("block_ok", false)):
+		# misread it: half the time he raises the wrong guard (and is hit anyway), else nothing at all
+		if int(a.ai.get("block_wrong", 0)) < 2 and a.state == Agent.IDLE and not a.shield_up():
+			_face(a, threat.global_position)
+			a.start_block((int(threat.attack_dir) + 1 + int(a.ai.get("block_wrong", 0))) % 4)   # the same misread all swing
 		return
 	if a.state == Agent.READY and a.state_t > a.ready_time():
 		return              # committed: trade blows
 	_face(a, threat.global_position)
 	var dir: int = threat.attack_dir
 	a.start_block(dir)
+
+
+## Warband: under arrows, a man with a shield raises it while nobody is close enough to strike him —
+## standing in line, or walking up to the enemy (slower: a raised shield is heavy to march behind).
+## A charge at a run keeps the shield down once the enemy is near; so does anyone with a blow to strike.
+static func _shield_against_arrows(a: Agent, b: Battle) -> bool:
+	if not a.shield_up() or a.mounted or a.is_player or a.state not in [Agent.IDLE, Agent.BLOCK]:
+		return false
+	var v: Dictionary = b.volley[1 - a.side]
+	if v.is_empty() or b.time - float(v.t) > b.rules.num("ai", "shield_up_secs", 3.0):
+		return false
+	var tgt = a.ai.get("target")
+	if tgt != null and is_instance_valid(tgt) and tgt.global_position.distance_to(a.global_position) < a.reach() + 4.0:
+		return false                            # he is about to fight: weapon ready, not hiding
+	var from: Vector3 = v.pos
+	if from.distance_to(a.global_position) < 8.0:
+		return false
+	var order: Dictionary = b.order_of(a)
+	if order.get("type", "charge") in ["hold", "stand"] and a.intent_move.length() < 0.2:
+		_face(a, from)                          # standing in line: turn the shield to the archers
+	elif (from - a.global_position).normalized().dot(a.forward()) < 0.2:
+		return false                            # they shoot from behind / the side while he marches: no use
+	if a.state != Agent.BLOCK:
+		a.start_block(Agent.Dir.UP)
+	return true
+
+
+## 顶枪 (Bannerlord's spear brace, the answer to Warband's cavalry): a spearman on foot who sees a horseman
+## coming straight at him, fast, plants his spear and waits for it — unless someone is at him on foot.
+static func _brace(a: Agent, b: Battle) -> bool:
+	if a.mounted or a.is_player or a.routed or a.using_ranged:
+		a.braced = false
+		return false
+	var w := a.weapon()
+	if w.get("kind", "") != "polearm" or float(w.get("thrust", 0)) <= 0.0:
+		a.braced = false
+		return false
+	if a.state != Agent.IDLE and not a.braced:
+		return false
+	var rider: Agent = null
+	var origin := a.global_position
+	var foot_close := false
+	for e: Agent in b.agents_near(origin, b.rules.num("ai", "brace_look", 16.0)):
+		if e.side == a.side or not e.alive() or e.state == Agent.DOWN:
+			continue
+		var to := origin - e.global_position
+		to.y = 0.0
+		var d := to.length()
+		if not e.mounted:
+			if d < 2.4:
+				foot_close = true
+			continue
+		if e.speed < b.rules.num("combat", "brace_min_speed", 3.2) or d < 0.5:
+			continue
+		if e.forward().dot(to / d) < 0.8:
+			continue                         # not riding at me
+		if rider == null or d < rider.global_position.distance_to(origin):
+			rider = e
+	if rider == null or foot_close:
+		a.braced = false
+		return false
+	# does he see it in time? (better troops more often)
+	var key := "%d" % rider.get_instance_id()
+	if a.ai.get("brace_key", "") != key:
+		a.ai["brace_key"] = key
+		a.ai["brace_ok"] = randf() < b.rules.num("ai", "brace_base", 0.45) + 0.12 * a.tier()
+	if not bool(a.ai.get("brace_ok", false)):
+		return false
+	if a.state == Agent.BLOCK:
+		a.stop_block()
+	if a.state != Agent.IDLE:
+		return false
+	a.intent_move = Vector3.ZERO
+	_face(a, rider.global_position + rider.velocity * 0.3)
+	a.braced = true
+	return true
 
 
 # ------------------------------------------------------------------ cavalry
@@ -365,6 +451,7 @@ static func _cavalry(a: Agent, b: Battle, tgt: Agent) -> void:
 		# point the couched lance at the target (lead it a little)
 		var lead: Vector3 = tgt.global_position + tgt.velocity * clampf(d / maxf(a.speed, 3.0), 0.0, 1.0)
 		_steer(a, b, lead, 1.0)
+		a.couch_pitch = clampf(a.tilt_at(tgt) * 0.8 + 0.12, -0.35, 0.22)     # level at a rider, down at a man on foot
 		if d < 3.0 and a.speed < 4.0 and a.state == Agent.IDLE:
 			a.start_attack(Agent.Dir.RIGHT if to.dot(a.right()) > 0 else Agent.Dir.LEFT)
 			a.tilt_target = tgt
@@ -402,15 +489,36 @@ static func _shoot(a: Agent, b: Battle, tgt: Agent, dt: float) -> void:
 			a.intent_move = (to.normalized() + perp * 0.3).normalized()
 		else:
 			a.intent_move = perp * 0.7
-	elif d > rng and order.get("type", "charge") == "charge":
-		_steer(a, b, tgt.global_position, 1.0)
-	elif order.get("type", "charge") in ["hold", "stand", "follow"]:
-		var slot: Vector3 = b.slot_of(a)
-		var sd := Vector2(slot.x - a.global_position.x, slot.z - a.global_position.z).length()
-		a.intent_move = (slot - a.global_position).normalized() * 0.8 if sd > 1.5 else Vector3.ZERO
-		a.intent_move.y = 0
 	else:
-		a.intent_move = b.separation(a) * 0.4
+		# Warband's foot archers stand to shoot: on the march (catching up with their slot, closing the range)
+		# they put the bow down and walk; once there they halt, draw and loose
+		var kind: String = order.get("type", "charge")
+		var moving := false
+		if kind == "charge":
+			# close to a range where arrows tell (not the bow's very longest), then shoot
+			var eff: float = rng * b.rules.num("ai", "archer_charge_range", 0.6)
+			if d > eff and not (a.state == Agent.AIM and d < rng):
+				_steer(a, b, tgt.global_position, 1.0)
+				a.intent_run = d > eff + 12.0
+				moving = true
+			else:
+				a.intent_move = b.separation(a) * 0.4
+		elif kind in ["hold", "stand", "follow"]:
+			var slot: Vector3 = b.slot_of(a)
+			var sd := Vector2(slot.x - a.global_position.x, slot.z - a.global_position.z).length()
+			var slack: float = b.rules.num("ai", "archer_slot_slack", 3.0) * (1.5 if kind == "follow" else 1.0)
+			if sd > slack or (sd > 1.2 and a.state != Agent.AIM):
+				_steer(a, b, slot, 1.0 if sd > 2.0 else 0.6)
+				a.intent_run = sd > 6.0
+				moving = sd > slack
+			else:
+				a.intent_move = b.separation(a) * 0.3
+		else:
+			a.intent_move = b.separation(a) * 0.4
+		if moving:
+			if a.state == Agent.AIM:
+				a._set_state(Agent.IDLE, 0.0)     # lower the bow and keep up
+			return
 	if d > rng * 1.15:
 		if a.state == Agent.AIM:
 			a.state = Agent.IDLE

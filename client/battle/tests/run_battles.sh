@@ -25,5 +25,5 @@ for sd in range(1, n + 1):
     print(f"seed {sd} 胜方 {r['winner']} 用时 {r['time']:.0f}s | " + " | ".join(sides))
     print(f"    挥砍 {st.get('swings',0)} 接触 {st.get('melee_contact',0)} 格挡 {st.get('blocked',0)} 碰到友军 {st.get('ally_bounce',0)}"
           f" 箭 {st.get('arrow_hits',0)}/{st.get('arrows',0)}（盾挡 {st.get('arrow_shield',0)}） 误伤 {st.get('friendly_hits',0)}"
-          f" 冲撞 {st.get('bump',0)} 端枪 {st.get('couch',0)} 伤害 步/射/骑 {st.get('dmg_inf',0)}/{st.get('dmg_arc',0)}/{st.get('dmg_cav',0)}")
+          f" 冲撞 {st.get('bump',0)} 端枪 {st.get("couch",0)} 顶枪 {st.get("brace",0)} 破防 {st.get("crush_through",0)} 伤害 步/射/骑 {st.get('dmg_inf',0)}/{st.get('dmg_arc',0)}/{st.get('dmg_cav',0)}")
 PY

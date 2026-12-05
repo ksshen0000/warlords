@@ -57,6 +57,7 @@ var _drag := false
 var _hits: Array = []
 var _mouse := Vector2.ZERO
 var settings: Node = null   # settings.gd: edge scrolling
+var covered := false        # a full-screen window is over the map (main.gd): don't scroll it behind the player's back
 var time_flowing := false   # set by main: legs/hooves animate only while game time passes
 var _facing := {}           # party id -> +1 (east) / -1 (west)
 var _show_names := false    # hold Alt: show every party's name (Bannerlord)
@@ -66,6 +67,7 @@ var _at := {}               # settlement id -> [party ids]
 var vision := 0.0            # player's sight radius in world units (0 = see everything)
 var my_kingdom = null        # player's kingdom id: its settlements are always known
 var my_fiefs: Array = []
+var boat_route: Array = []        # afloat: the rest of the way down the river ([[x, y]…], from the player)
 var known_hideouts: Array = []   # hideouts your scouts have found (others are not drawn)
 var _last_seen := {}             # party id -> {"pos": Vector2, "day": int}: where you last saw it
 var pin_hover := ""          # "settlement:id" — screenshot/test aid: keeps that tooltip open
@@ -390,7 +392,7 @@ func _process(delta: float) -> void:
 	var focus_owner := get_viewport().gui_get_focus_owner()
 	var typing := focus_owner is LineEdit or focus_owner is SpinBox or focus_owner is TextEdit
 	_show_names = Input.is_key_pressed(KEY_ALT) and not typing
-	if not typing:
+	if not typing and not covered:
 		var pan := Vector2.ZERO
 		if Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT):
 			pan.x += 1
@@ -588,6 +590,20 @@ class RiverPainter extends Node2D:
 
 
 func _draw_route() -> void:
+	if boat_route.size() >= 2:
+		# the way by water: a dotted line along the river to the landing, an anchor at the end
+		var pts := PackedVector2Array()
+		pts.append(to_screen(party_world_pos(player_id)))
+		for i in range(1, boat_route.size()):
+			pts.append(to_screen(Vector2(boat_route[i][0], boat_route[i][1])))
+		var col := Color(0.62, 0.86, 1.0, 0.95)
+		for i in range(pts.size() - 1):
+			if i % 2 == 0:
+				draw_line(pts[i], pts[i + 1], col, 2.5, true)
+		var e := pts[pts.size() - 1]
+		draw_arc(e, 7, 0, TAU, 20, col, 2.0, true)
+		draw_line(e + Vector2(0, -5), e + Vector2(0, 5), col, 2.0, true)
+		draw_arc(e + Vector2(0, 1), 4, 0.2, PI - 0.2, 8, col, 2.0, true)
 	if state.parties.has(player_id):
 		var pp: Dictionary = state.parties[player_id]
 		if pp.target_pos != null and pp.inside == null:
@@ -740,7 +756,16 @@ func _draw_party(pid: String, s: float) -> void:
 		draw_arc(Vector2.ZERO, 17.0 * k, 0, TAU, 32, Color(0.55, 1.0, 0.6, 0.35 + 0.2 * sin(_time * 3.0)), 2.5)
 	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
+	if bool(p.get("boat", false)):
+		var bc2 := Color.WHITE if p.side == "__player" else faction_color(p.side)
+		_draw_boat(pos, k, face, ph, moving, bc2)
+		label = ("你 %d · 船上" % int(p.size)) if (kind == "player" and (hov or sel or _show_names)) else label
+		label_col = GOLD
+		top = 40.0 * k
+		kind = "_boat"
 	match kind:
+		"_boat":
+			pass
 		"player":
 			var bc := Color.WHITE if p.side == "__player" else faction_color(p.side)
 			_draw_escort(pos, k, face, ph, moving, horse, bc, int(p.size))
@@ -811,6 +836,38 @@ func _draw_party(pid: String, s: float) -> void:
 	if label.strip_edges() != "":
 		_text(pos + Vector2(0, -top - 5 * k), label.strip_edges(), int((13 if kind == "player" else 11) * s), label_col)
 	_hits.append({"kind": "party", "id": pid, "rect": Rect2(pos + Vector2(-13, -top) * Vector2(k, 1), Vector2(26 * k, top + 6 * k))})
+
+
+## A river junk (楼船 in small): a dark hull with a raised stern, a mat sail in the party's colours, oars
+## dipping as it goes, ripples on the water. Bobs gently.
+func _draw_boat(pos: Vector2, k: float, face: float, ph: float, moving: bool, sail: Color) -> void:
+	var bob := sin(_time * 2.2 + ph * 0.1) * 1.2 * k
+	var p := pos + Vector2(0, bob)
+	# ripples / wake
+	for i in 3:
+		var t := fmod(_time * 0.6 + i / 3.0, 1.0)
+		var r := (10.0 + t * 14.0) * k
+		draw_set_transform(pos + Vector2(-6.0 * face * t, 2), 0.0, Vector2(1.0, 0.35))
+		draw_arc(Vector2.ZERO, r, 0, TAU, 28, Color(0.85, 0.95, 1.0, 0.35 * (1.0 - t)), 1.5)
+		draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	# oars
+	if moving:
+		for i in 3:
+			var x := (-7.0 + i * 6.0)
+			var sw := sin(_time * 6.0 + i) * 3.0
+			draw_line(p + Vector2(x * face, 1) * k, p + Vector2((x - 4 + sw) * face, 7) * k, Color("5a4630"), 1.4 * k, true)
+	# hull: low and long, the stern raised (楼)
+	_shape(p, k, face, [Vector2(-16, -2), Vector2(14, -2), Vector2(18, -6), Vector2(16, 2), Vector2(10, 5),
+		Vector2(-12, 5), Vector2(-17, 1)], Color("6b4a2c"))
+	_shape(p, k, face, [Vector2(-15, -2), Vector2(-15, -9), Vector2(-7, -9), Vector2(-7, -2)], Color("8a6440"))   # stern cabin
+	draw_line(p + Vector2(-16 * face, -10) * k, p + Vector2(-6 * face, -10) * k, Color("3a2a1a"), 1.6 * k, true)
+	# mast and mat sail
+	draw_line(p + Vector2(3 * face, -2) * k, p + Vector2(3 * face, -30) * k, Color("3a2a1a"), 1.8 * k, true)
+	_shape(p, k, face, [Vector2(4, -28), Vector2(13, -26), Vector2(14, -6), Vector2(4, -6)], sail.lerp(Color("d8c9a0"), 0.35))
+	for y in [-22.0, -16.0, -11.0]:
+		draw_line(p + Vector2(4 * face, y) * k, p + Vector2(13.5 * face, y + 0.5) * k, Color(0.25, 0.2, 0.12, 0.6), 1.0 * k, true)   # battens
+	# a pennant
+	_shape(p, k, face, [Vector2(3, -30), Vector2(10, -32 + sin(_time * 5.0)), Vector2(3, -34)], sail, false)
 
 
 func _is_moving(pid: String, p: Dictionary) -> bool:

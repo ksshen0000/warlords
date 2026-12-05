@@ -32,6 +32,8 @@ func _ready() -> void:
 	cam.current = true
 	if mode == "siege":
 		_siege_shots()
+	elif mode == "hideout":
+		_hideout_shots()
 	else:
 		_field_shots()
 	end_time = shots[-1][1]
@@ -171,6 +173,51 @@ func _field_shots() -> void:
 		var r := lerpf(18.0, 45.0, k)
 		var want := c + Vector3(cos(ang) * r, lerpf(6.0, 34.0, k), sin(ang) * r)
 		_move(want, c, dt, first, 6.0, 4.0)])
+
+
+# ------------------------------------------------------------------ storming a bandit lair (the story demo)
+func _hero() -> Agent:
+	if b.player and b.player.alive():
+		return b.player
+	return _pick(_alive(0), _centroid(_alive(0)))
+
+
+func _hideout_shots() -> void:
+	# 1. behind the band as it goes in, the leader at its head
+	shots.append([0.0, 7.0, func(dt: float, lt: float, first: bool):
+		var h := _hero()
+		if h == null:
+			return
+		var p := h.global_position
+		var fwd := h.forward()
+		var k := _ease(lt / 7.0)
+		var want := p - fwd * lerpf(11.0, 5.5, k) + h.right() * 1.5 + Vector3(0, lerpf(5.0, 2.4, k), 0)
+		_move(want, p + fwd * 8.0 + Vector3(0, 1.2, 0), dt, first, 4.0, 4.0)])
+	# 2. over his shoulder in the fight
+	shots.append([7.0, 18.0, func(dt: float, lt: float, first: bool):
+		var h := _hero()
+		if h == null:
+			return
+		var p := h.global_position
+		var fwd := h.forward()
+		var want := p - fwd * 3.0 + h.right() * 0.9 + Vector3(0, 2.1, 0)
+		_move(want, p + fwd * 5.0 + Vector3(0, 1.1, 0), dt, first, 5.0, 4.0)])
+	# 3. round him, close, as the blows land
+	shots.append([18.0, 28.0, func(dt: float, lt: float, first: bool):
+		var h := _hero()
+		var c := h.global_position if h else _melee_point(_centroid(_alive()))
+		var ang := 1.2 + lt * 0.22
+		var want := c + Vector3(cos(ang) * 5.5, 2.6, sin(ang) * 5.5)
+		_move(want, c + Vector3(0, 1.0, 0), dt, first, 3.0, 4.0)])
+	# 4. up over the lair
+	shots.append([28.0, 35.0, func(dt: float, lt: float, first: bool):
+		if first:
+			_anchor = _melee_point(_centroid(_alive()))
+		var k := _ease(lt / 7.0)
+		var ang := 2.4 + lt * 0.05
+		var r := lerpf(9.0, 28.0, k)
+		var want := _anchor + Vector3(cos(ang) * r, lerpf(4.0, 22.0, k), sin(ang) * r)
+		_move(want, _anchor, dt, first, 6.0, 4.0)])
 
 
 # ------------------------------------------------------------------ siege assault

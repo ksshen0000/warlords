@@ -20,7 +20,7 @@ def _nearby(w: World, p: Party, radius: float, seen_only: bool = True):
     if seen_only:
         radius = min(radius, sight(w, p))
     for q in w.parties.values():
-        if q is p or not q.alive or q.inside:
+        if q is p or not q.alive or q.inside or q.memo.get("boat"):
             continue
         d = dist(p.pos, q.pos)
         if d <= radius:
@@ -54,7 +54,7 @@ def _prey(w: World, p: Party, radius: float, ratio: float, kinds=None):
             continue
         if q.kind == "player" and T.healthy(q.troops) == 0 and q.gold < 50:
             continue                        # nothing to take from a lone, penniless wanderer
-        if q.inside:
+        if q.inside or q.memo.get("boat"):        # afloat: out of reach of anyone on land
             continue
         qp = w.party_power(q)
         if qp * ratio < mine:
@@ -67,7 +67,7 @@ def _prey(w: World, p: Party, radius: float, ratio: float, kinds=None):
 def _engage_if_contact(w: World, p: Party) -> bool:
     if p.target and p.target["kind"] == "party" and p.mode in ("chase",):
         q = w.parties.get(p.target["id"])
-        if q and q.alive and not q.inside and w.hostile(p, q) and dist(p.pos, q.pos) <= M.CONTACT:
+        if q and q.alive and not q.inside and not q.memo.get("boat") and w.hostile(p, q) and dist(p.pos, q.pos) <= M.CONTACT:
             if q.kind == "player":
                 from .player import encounter_from_ai
                 return encounter_from_ai(w, p)      # the player chooses: fight, flee, pay, surrender
@@ -108,7 +108,7 @@ def bandit(w: World, p: Party) -> None:
         return
     if p.mode == "chase":
         q = w.parties.get(p.target["id"]) if p.target else None
-        if q and q.alive and not q.inside and dist(q.pos, p.pos) < min(90, sight(w, p) * 1.3) \
+        if q and q.alive and not q.inside and not q.memo.get("boat") and dist(q.pos, p.pos) < min(90, sight(w, p) * 1.3) \
                 and w.hour < p.memo.get("chase_until", 0):
             return
     prey = _prey(w, p, sight(w, p), 1.25)
@@ -304,7 +304,7 @@ def merc(w: World, p: Party) -> None:
         return
     if p.mode == "chase" and p.target:
         q = w.parties.get(p.target["id"])
-        if q and q.alive and not q.inside and dist(q.pos, p.pos) < 200 and w.hostile(p, q):
+        if q and q.alive and not q.inside and not q.memo.get("boat") and dist(q.pos, p.pos) < 200 and w.hostile(p, q):
             return
     kinds = ("lord", "caravan", "villager", "bandit", "merc") if p.contract else ("bandit",)
     prey = _prey(w, p, 200 if p.contract else 120, 1.2, kinds)

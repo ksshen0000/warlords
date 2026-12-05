@@ -765,8 +765,22 @@ def _hero_entry(w: World, p: Party) -> dict:
                 "companions": battle_entries(w)}           # they fight beside you
     if p.hero:
         h = w.heroes[p.hero]
-        return {"name": h.name, "troop": f"{h.culture}_cav4"}
+        return {"name": h.name, "troop": f"{h.culture}_cav4", "loadout": rank_outfit(w, h, court=False)}
     return {}
+
+
+def rank_outfit(w: World, h, court: bool) -> dict:
+    """How a lord looks (client rules.gd loadout: on top of his troop's kit): a ruler in a court robe and
+    crown at an audience, in gilded 明光铠 with a yellow plume in the field; a general in 明光铠, red plume
+    and cape, sword at his side."""
+    k = w.kingdoms.get(h.kingdom)
+    ruler = bool(k and k.ruler == h.id)
+    if court and ruler:
+        return {"melee": ["fists"], "armor": 0, "head_armor": 0, "look": {"rank": "ruler", "court": True, "body": 0, "head": 0}}
+    out = {"extends_troop": True, "look": {"rank": "ruler" if ruler else "lord", "body": 4, "head": 4}}
+    if court:
+        out.update(melee=["sword"], shield="", ranged="")       # at an audience: a sword at the side, no lance or shield
+    return out
 
 
 def battle_setup(w: World, att: Party, dfn: Party) -> dict:

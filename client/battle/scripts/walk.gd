@@ -231,6 +231,10 @@ func _spawn_npc(tid: String, p: Vector3, col: Color, label: String, override: Di
 	a.intent_yaw = a.heading
 	a.rotation.y = a.heading
 	a.ai["lab"] = true                 # no battle AI: walk.gd moves them
+	# how he appears on the conversation screen
+	var nm := label.get_slice(" · ", 0) if label != "" else ""
+	a.set_meta("pt", {"troop": tid, "color": "#" + col.to_html(false), "name": nm,
+		"role": label.get_slice(" · ", 1) if label.contains(" · ") else "", "loadout": override})
 	if a.rig and a.rig.label:
 		a.rig.label.no_depth_test = false      # names are hidden behind houses
 		a.rig.label.visibility_range_end = 30.0
@@ -268,6 +272,11 @@ func _physics_process(dt: float) -> void:
 		return
 	for s in strollers:
 		var a: Agent = s.agent
+		if a == _talk_to and player:              # stopped to talk: he faces you
+			a.intent_move = Vector3.ZERO
+			var f := player.global_position - a.global_position
+			a.intent_yaw = atan2(-f.x, -f.z)
+			continue
 		var to: Vector3 = s.goal - a.global_position
 		to.y = 0.0
 		if to.length() < 1.2:
@@ -502,6 +511,8 @@ func _unhandled_input(e: InputEvent) -> void:
 		if k == KEY_ESCAPE and not _busy:
 			if _session == "trade":
 				_panel.trading = false
+			elif str(_panel.menu.get("type", "")) == "chatter":
+				_end_talk()
 			elif _panel.menu.get("options", []).any(func(o): return o.id == "back"):
 				_act("back", {})
 		return
@@ -538,7 +549,28 @@ func _chatter(n: Dictionary) -> void:
 		var rum: Array = setup.get("rumors", [])
 		if not rum.is_empty() and _rng.randf() < 0.4:
 			lines = rum
-	_toast("「%s」" % lines[_rng.randi() % lines.size()], 5.0)
+	_talk_to = n.agent
+	_session = "menu"
+	_chat_lines = lines
+	_open_panel(_chatter_menu(lines[_rng.randi() % lines.size()], n))
+
+
+var _chat_lines: Array = []
+
+
+## Townsfolk have no business with you, but they talk (Warband's "townsman" dialogue): a line, then ask
+## around or take your leave. Answered here, without the server.
+func _chatter_menu(line: String, n: Dictionary) -> Dictionary:
+	var who: String = "酒客" if (n.get("patron", false) or room == "inn") else ("府中僚属" if room == "hall" else \
+		{"village": "村民", "castle": "戍卒"}.get(lay.kind, "城中百姓"))
+	var pt: Dictionary = (n.agent.get_meta("pt", {}) as Dictionary).duplicate() if is_instance_valid(n.agent) else {}
+	if str(pt.get("name", "")) == "":
+		pt["name"] = who
+	if str(pt.get("role", "")) == "":
+		pt["role"] = str(setup.get("place", ""))
+	return {"type": "chatter", "title": who, "text": "「%s」" % line, "portrait": pt, "options": [
+		{"id": "_rumor", "label": "「最近可有什么消息？」", "enabled": true},
+		{"id": "_bye", "label": "「告辞。」", "enabled": true}]}
 
 
 func _choose(sp: Dictionary) -> void:
@@ -600,6 +632,14 @@ func _on_api(_kind: String, data: Dictionary) -> void:
 
 
 func _open_panel(m: Dictionary) -> void:
+	# whoever you walked up to is the one speaking: a server menu without a speaker gets his figure
+	if not m.has("portrait") and not m.has("gear") and not m.has("market") and str(m.get("type", "")) != "settlement" \
+			and _talk_to and is_instance_valid(_talk_to) and _talk_to.has_meta("pt"):
+		m = m.duplicate()
+		var pt: Dictionary = (_talk_to.get_meta("pt") as Dictionary).duplicate()
+		if str(pt.get("name", "")) == "":
+			pt["name"] = str(m.get("title", ""))
+		m["portrait"] = pt
 	if _talk_to and is_instance_valid(_talk_to) and _talk_to.rig and _talk_to.rig.label:
 		_talk_to.rig.label.visible = false            # the name is in the panel's title
 	_panel.open(m)
@@ -643,6 +683,7 @@ func _refresh(st: Dictionary) -> void:
 				npcs.erase(n)
 				agents.erase(n.agent)
 				n.agent.queue_free()
+	_rebuild_grid()                           # the recruits are gone: out of the neighbour grid too
 	if _street:
 		_street._refresh(st)
 
@@ -790,6 +831,16 @@ func _build_ui() -> void:
 	_panel.grow_horizontal = Control.GROW_DIRECTION_BEGIN      # the equipment screen is wider: grow leftwards
 	root.add_child(_panel)
 	_panel.action.connect(func(id, data):
+		if id == "_bye":
+			_end_talk()
+			return
+		if id == "_rumor":
+			var rum: Array = setup.get("rumors", [])
+			var pool: Array = rum if not rum.is_empty() else _chat_lines
+			var m: Dictionary = _panel.menu.duplicate(true)
+			m["text"] = "「%s」" % pool[_rng.randi() % pool.size()] if not pool.is_empty() else "「没听说什么。」"
+			_open_panel(m)
+			return
 		if _busy or _api == null:
 			return
 		_act(id, data))

@@ -66,6 +66,13 @@ var block_dir := Dir.UP
 var release_pending := false
 var hit_done := false
 var couched := false
+var braced := false                  # 顶枪: a spear planted against a charging horse (on foot, standing)
+var _brace_cd := {}
+var couch_req := false               # the player pressed X: lower the lance when the horse is fast enough
+var couch_k := 0.0                   # 0..1 how far the lance has come down (it strikes only at 1)
+var couch_pitch := 0.0               # aim of the couched lance (+ up, - down): the player's look / the AI's target
+var turn_rate := 0.0                 # rad/s the horse is turning (a hard turn lifts the couched lance)
+var _prev_heading := 0.0
 var routed := false
 var outcome := ""                    # "" / killed / wounded / routed
 var last_attacker: Agent = null
@@ -243,6 +250,13 @@ func tier() -> int:
 
 func can_thrust() -> bool:
 	return float(weapon().get("thrust", 0)) > 0.0
+
+
+## A polearm that can be planted against a charge: on foot, spear / 戟 in hand, nothing else going on.
+func can_brace() -> bool:
+	var w := weapon()
+	return not mounted and not using_ranged and w.get("kind", "") == "polearm" and float(w.get("thrust", 0)) > 0.0 \
+		and switch_t <= 0.0 and state == IDLE
 
 
 func allowed_dirs() -> Array:
@@ -615,12 +629,17 @@ func regroup(facing: float) -> void:
 # ------------------------------------------------------------------ simulation
 func step(dt: float) -> void:
 	state_t += dt
+	if dt > 0.0:
+		turn_rate = lerpf(turn_rate, wrapf(heading - _prev_heading, -PI, PI) / dt, clampf(dt * 10.0, 0.0, 1.0))
+	_prev_heading = heading
 	if switch_t > 0.0:
 		switch_t -= dt
 		if _switch_to != "" and switch_t <= switch_len * 0.5:
 			_finish_switch()
 		if switch_t <= 0.0:
 			switch_t = 0.0
+	if braced and not can_brace():
+		braced = false
 	match state:
 		READY:
 			if tilt_target != null and not is_player:
@@ -701,8 +720,8 @@ func _move(dt: float) -> void:
 			mult = 0.55
 		elif state == STUN:
 			mult = 0.25
-		if down or state == KICK:
-			mult = 0.0
+		if down or state == KICK or braced:
+			mult = 0.0                        # a braced spearman stands his ground
 		if battle.siege_def >= 0 and battle.field.on_ladder(position):
 			mult *= tuning.ladder_speed     # hand over hand up a scaling ladder
 		var m := intent_move.limit_length(1.0)
@@ -838,6 +857,8 @@ const SWING_BODY := [
 	[-0.45, 0.2, -0.06, 0.25, 0.32],    # thrust: shoulder back, then a lunge
 ]
 const PELVIS_Y := 0.92
+const WRIST_COCK := 0.95          # rad the blade lags behind the arm, wound up
+const WRIST_FOLLOW := 0.3         # rad it runs ahead of the arm at the end of the cut
 const FALL_TIME := 0.6            # the topple when knocked out (was 0.42: too quick to follow)
 var fall_dir := Vector3(0, 0, 1)        # direction the body topples (own frame), set when hit
 
@@ -890,25 +911,40 @@ func pose() -> Dictionary:
 			if attack_dir == Dir.DOWN:
 				off = Vector3(0, 0, -0.45 * (1.0 - q))
 		BLOCK:
-			arm = Vector3(0.1, 0.45, -0.9)
-			reach = 0.44
+			# Warband's guards: overhead — the blade held level above the head; to a side — the blade upright
+			# on that side, hilt at the chest, covering head and flank; against a thrust — hilt at the chest,
+			# blade slanting down across the belly
 			crouch = 0.06
 			match block_dir:
 				Dir.UP:
-					wdir = Vector3(-1.0, 0.25, -0.1)
-					lean = -0.06
+					arm = Vector3(-0.1, 0.95, -0.32)
+					wdir = Vector3(-1.0, 0.06, -0.2)
+					reach = 0.5
+					lean = -0.04
 				Dir.RIGHT:
-					wdir = Vector3(0.35, 1.0, -0.25)       # guarding against a swing from the enemy's right = my left
-					twist = 0.25
+					arm = Vector3(-0.55, -0.22, -0.8)       # a swing from the enemy's right comes in on my left
+					wdir = Vector3(-0.12, 1.0, -0.18)
+					reach = 0.48
+					twist = 0.3
 				Dir.LEFT:
-					wdir = Vector3(-0.35, 1.0, -0.25)
-					twist = -0.25
+					arm = Vector3(0.38, -0.24, -0.9)
+					wdir = Vector3(0.12, 1.0, -0.18)
+					reach = 0.48
+					twist = -0.22
 				Dir.DOWN:
-					wdir = Vector3(0.0, -0.9, -0.5)
+					arm = Vector3(-0.22, -0.42, -0.88)
+					wdir = Vector3(0.12, -0.75, -0.62)
+					reach = 0.46
 					lean = 0.1
 			if shield_up():
-				larm = Vector3(-0.05, 0.25, -1.0)
-				lreach = 0.42
+				# the shield up in front: its rim at the eyes, covering face and chest; the weapon held back
+				# at the right shoulder, ready to strike over it
+				larm = Vector3(0.4, 0.2, -0.9)
+				lreach = 0.4
+				arm = Vector3(0.45, -0.15, -0.55)
+				wdir = Vector3(0.1, 0.9, 0.35)
+				reach = 0.45
+				twist = 0.12
 		AIM, RELOAD:
 			shooting = true
 			var d := (aim_point - chest()).normalized() if state == AIM else forward()
@@ -945,6 +981,23 @@ func pose() -> Dictionary:
 			larm = Vector3(-0.75, 0.15, 0.3)
 			reach = 0.6
 			lreach = 0.6
+	# the wrist: wound up, the blade cocks back past the arm (over the shoulder); in the strike it whips
+	# through and runs a little past the hand; in the recovery it comes back in line
+	if state in [READY, STRIKE, RECOVER] and attack_dir != Dir.DOWN and not long_weapon and not couched:
+		var path: Array = STRIKE_PATH[attack_dir]
+		var n: Vector3 = (path[0] as Vector3).cross(path[2] as Vector3).normalized()
+		var lag := 0.0
+		var cock := WRIST_COCK
+		match state:
+			READY:
+				lag = -cock * _ease_out(state_t / ready_time())
+			STRIKE:
+				var u := clampf(state_t / maxf(0.001, state_len), 0.0, 1.0)
+				lag = lerpf(-cock, WRIST_FOLLOW, _smooth(minf(1.0, u * 1.25)))
+			RECOVER:
+				lag = WRIST_FOLLOW * (1.0 - _smooth(state_t / maxf(0.01, state_len)))
+		if absf(lag) > 0.001 and n != Vector3.ZERO:
+			wdir = arm.normalized().rotated(n, lag)
 	if state in [READY, STRIKE, RECOVER] and absf(swing_tilt) > 0.001 and not couched:
 		# pitch the whole swing about the shoulders' left-right axis; lean into a low cut
 		var k := 1.0
@@ -966,15 +1019,27 @@ func pose() -> Dictionary:
 		wdir = _sl(Vector3(0.1, 0.55, -0.85), Vector3(0.15, -0.5, 0.85), u)
 		reach = 0.5
 	if couched:
-		arm = Vector3(0.18, -0.12, -1.0)
+		# the lance comes down from upright to level under the arm, pointed where it is aimed
+		var lv := Vector3(0.18, -0.12 + couch_pitch, -1.0).normalized()
+		arm = _sl(Vector3(0.2, -0.1, -1.0), lv, couch_k)
+		wdir = _sl(Vector3(0.0, 0.9, -0.45), lv, couch_k)
 		reach = 0.55
-		lean = 0.15
+		lean = 0.15 * couch_k
 	if long_weapon and state in [IDLE, RECOVER, BLOCK] and not couched:
 		arm = Vector3(0.2, -0.1, -1.0)
 		wdir = Vector3(0.0, 0.25, -1.0) if state != BLOCK else wdir
 		larm = Vector3(-0.05, -0.15, -1.0)      # both hands on the shaft
 		lreach = 0.55
-	if shield_up() and state != BLOCK and not shooting and state not in [DOWN, DEAD]:
+	if braced:
+		# 顶枪: crouched, the butt low behind, the point up at a horse's chest
+		arm = Vector3(0.12, -0.32, -0.95)
+		wdir = Vector3(0.0, 0.36, -1.0)
+		larm = Vector3(-0.02, -0.18, -1.0)
+		reach = 0.55
+		lreach = 0.62
+		crouch = 0.2
+		lean = 0.22
+	if shield_up() and state != BLOCK and not shooting and state not in [DOWN, DEAD] and not braced:
 		# shield carried at the side, ready to come up
 		larm = Vector3(-0.5, -0.45, -0.6) if state in [IDLE, RECOVER] else Vector3(-0.45, 0.0, -0.85)
 		lreach = 0.45
@@ -1038,11 +1103,24 @@ func _check_strike() -> void:
 
 func _horse_contacts() -> void:
 	var t: float = battle.time
-	# couched lance: automatic when galloping with a lance and not attacking
+	# couched lance (Warband): at a gallop, lance in hand, not attacking — the player asks for it with X, the AI
+	# lowers it on its own. It comes down over a moment and strikes only once it is level; slowing down or a
+	# hard turn lifts it again.
 	var w := weapon()
-	couched = not using_ranged and w.get("kind", "") == "lance" and speed > float(w.get("couch_speed", 7.5)) \
-		and state == IDLE
-	if couched:
+	var dt := get_physics_process_delta_time()
+	var cs := float(w.get("couch_speed", 7.5))
+	var can: bool = not using_ranged and w.get("kind", "") == "lance" and state == IDLE and switch_t <= 0.0 \
+		and (couch_req or not is_player)
+	var steady: bool = absf(turn_rate) < rules.num("horse", "couch_turn", 1.1)
+	if can and steady and (speed > cs or (couch_k > 0.0 and speed > cs * 0.82)):
+		couch_k = minf(1.0, couch_k + dt / rules.num("horse", "couch_lower", 0.45))
+	else:
+		if couch_k >= 1.0 and is_player and state == IDLE and battle.player == self:
+			battle.message("枪抬起来了（马速太慢或转得太急）", Color("cfd6dc"))
+		couch_k = maxf(0.0, couch_k - dt / 0.25)
+	couched = couch_k > 0.0
+	_braced_spears(t)
+	if couched and couch_k >= 1.0:
 		var seg := weapon_segment()
 		var hit: Array = battle.segment_hit(self, seg[0], seg[1], 0.1)
 		if not hit.is_empty() and t > float(_couch_cd.get(hit[0].get_instance_id(), 0.0)) and hit[0].side != side:
@@ -1062,6 +1140,32 @@ func _horse_contacts() -> void:
 		if along > 0.3 and along < 1.95 and absf(d.dot(rt)) < 0.75 and t > float(_bump_cd.get(o.get_instance_id(), 0.0)):
 			_bump_cd[o.get_instance_id()] = t + 1.2
 			battle.bump(self, o)
+
+
+## Riding at a braced spear (顶枪): the horse runs onto the point if it comes at the spearman from in front,
+## fast, within the spear's reach of the horse's chest.
+func _braced_spears(t: float) -> void:
+	var minv := rules.num("combat", "brace_min_speed", 3.2)
+	if speed < minv:
+		return
+	for o in battle.agents_near(global_position, 4.2):
+		if not o.braced or o.side == side or not o.alive():
+			continue
+		var to: Vector3 = global_position - o.global_position
+		to.y = 0.0
+		var d := to.length()
+		if d < 0.05 or d > o.reach() + 0.9:
+			continue
+		var dir := to / d
+		if o.forward().dot(dir) < cos(deg_to_rad(rules.num("combat", "brace_angle", 40))):
+			continue                                 # not in front of his point
+		if velocity.dot(-dir) < minv:
+			continue                                 # not riding at him
+		if t <= float(o._brace_cd.get(get_instance_id(), 0.0)):
+			continue
+		o._brace_cd[get_instance_id()] = t + 1.5
+		battle.brace_hit(o, self)
+		return
 
 
 func take_hit(dmg: float, from: Agent, knock: bool, blunt: bool) -> void:

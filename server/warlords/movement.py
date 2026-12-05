@@ -120,6 +120,34 @@ def _path_goal(w: World, p: Party, tp, look: int):
     return tuple(best)
 
 
+def _crossing(w: World, p: Party) -> bool:
+    """Is the way really across the great river (destination on the other bank), not just along it?"""
+    tp = target_pos(w, p)
+    if tp is None:
+        return True
+    here = bank_near(w.terrain, p.pos[0], p.pos[1])
+    there = bank_near(w.terrain, tp[0], tp[1])
+    if not here or not there:
+        return True
+    return here != there
+
+
+def bank_near(tr, x: float, y: float) -> int:
+    """The bank (Terrain.bank) at a point, or of the nearest land cell if the point is on the water's edge."""
+    from .terrain import NW, NH
+    c = tr.ncell(x, y)
+    if tr.bank[c]:
+        return tr.bank[c]
+    cx, cy = c % NW, c // NW
+    for r in (1, 2):
+        for dy in range(-r, r + 1):
+            for dx in range(-r, r + 1):
+                nx, ny = cx + dx, cy + dy
+                if 0 <= nx < NW and 0 <= ny < NH and tr.bank[ny * NW + nx]:
+                    return tr.bank[ny * NW + nx]
+    return 0
+
+
 def ferry_hours(p: Party) -> float:
     """Hours to ferry a party over a great river: the boats carry so many men an hour, a horse
     takes the room of two (balance.toml [movement] ferry_*)."""
@@ -131,6 +159,10 @@ def ferry_hours(p: Party) -> float:
 
 
 def move(w: World, p: Party, hours: float = 1.0) -> None:
+    if p.memo.get("boat"):
+        from .boats import sail
+        sail(w, p, hours)                      # afloat: down (or up) the river, not over the land
+        return
     if p.inside or not p.target or p.mode in ("siege", "raid", "idle"):
         return
     tr = w.terrain
@@ -178,7 +210,7 @@ def move(w: World, p: Party, hours: float = 1.0) -> None:
                         break
         here = tr.ferry[tr.ncell(p.pos[0], p.pos[1])]
         fid = tr.ferry[tr.ncell(nx, ny)]
-        if fid and fid != here and p.memo.get("ferried") != fid:
+        if fid and fid != here and p.memo.get("ferried") != fid and _crossing(w, p):
             # at the landing of a great river's ferry: wait for the boats before crossing
             need = p.memo.get("ferry_wait")
             if need is None or p.memo.get("ferry_at") != fid:

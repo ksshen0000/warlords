@@ -29,7 +29,30 @@ def active(w: World) -> list[dict]:
 
 def _giver_name(w: World, q: dict) -> str:
     h = w.heroes.get(q["giver"])
-    return h.name if h else w.settlements[q["town"]].name
+    return h.name if h else f"{w.settlements[q['town']].name}市令"
+
+
+def lord_present(w: World, s) -> bool:
+    """Is the lord of `s` in residence (Warband: you ask a lord for work in his hall, not in his absence)?"""
+    h = w.heroes.get(s.owner)
+    if h is None:
+        return False
+    hp = w.hero_party(h.id)
+    return hp is not None and hp.inside == s.id
+
+
+def lord_whereabouts(w: World, s) -> str:
+    h = w.heroes.get(s.owner)
+    hp = w.hero_party(h.id) if h else None
+    if h is None:
+        return "城主空缺"
+    if h.captive_of:
+        return f"{h.name}身陷囹圄"
+    if hp is None:
+        return f"{h.name}不在城中"
+    if hp.inside in w.settlements:
+        return f"{h.name}在{w.settlements[hp.inside].name}"
+    return f"{h.name}领兵在外"
 
 
 def _say(w: World, owner, s, kind: str, default: str, **fill) -> str:
@@ -41,21 +64,27 @@ def _say(w: World, owner, s, kind: str, default: str, **fill) -> str:
     return f"{owner.name}：「{line}」"
 
 
-def offers(w: World, s) -> list[dict]:
-    """The jobs on offer in town/castle `s` today (stable for the day, so reopening the menu shows the same)."""
+def offers(w: World, s, source: str = "lord") -> list[dict]:
+    """The jobs on offer in town/castle `s` today (stable for the day, so reopening the menu shows the same).
+    source "lord": the lord's own jobs (hideout, bandits, letter) — only while he is in residence;
+    source "guild": the town's 市令 (Warband's guild master) — fetching goods the town is short of."""
     Q = B.quests
-    if s.kind not in ("town", "castle") or s.owner not in w.heroes:
+    if s.kind not in ("town", "castle"):
         return []
     if len(active(w)) >= Q.max_active or any(q["town"] == s.id for q in active(w)):
         return []
-    if w.player.get("quest_refused", {}).get(s.id, -1) == w.day:
+    if w.player.get("quest_refused", {}).get(f"{s.id}:{source}", -1) == w.day:
+        return []
+    rng = random.Random(zlib.crc32(f"{w.seed}:{s.id}:{w.day}:{source}".encode()))
+    out: list[dict] = []
+    base_id = f"q{w.day}_{s.id}"
+    if source == "guild":
+        return _guild_offers(w, s, rng, base_id) if s.kind == "town" else []
+    if s.owner not in w.heroes or not lord_present(w, s):
         return []
     owner = w.heroes[s.owner]
     if owner.rel(PID) < Q.min_relation:
         return []
-    rng = random.Random(zlib.crc32(f"{w.seed}:{s.id}:{w.day}".encode()))
-    out: list[dict] = []
-    base_id = f"q{w.day}_{s.id}"
     # 剿灭匪巢: an active hideout the player could find, not too far
     taken = {q["target"] for q in active(w)}
     lairs = [h for h in w.settlements.values() if h.kind == "hideout" and h.active and dist(h.pos, s.pos) < Q.hideout_range
@@ -91,21 +120,23 @@ def offers(w: World, s) -> list[dict]:
                     "title": f"送信给{t.name}",
                     "text": _say(w, owner, s, "letter", f"这封书信务必亲手交给{w.kingdoms[t.kingdom].name}的{t.name}。",
                                  target=t.name, target_kingdom=w.kingdoms[t.kingdom].name)})
-    # 运送物资: a good the town market is short of
-    if s.kind == "town":
-        # everyday goods only (grain, timber, salt, iron, cloth): an errand, not a fortune
-        cheap = [g for g in GOODS if GOODS[g][1] <= Q.goods_max_value]
-        g = min(cheap, key=lambda x: s.market.get(x, 0))
-        qty = rng.randint(Q.goods_qty[0], Q.goods_qty[1])
-        price = w.price(s, g)
-        out.append({"id": base_id + "g", "kind": "goods", "giver": owner.id, "town": s.id, "target": s.id,
-                    "good": g, "qty": qty, "reward": int(price * qty + Q.goods_bonus), "renown": Q.goods_renown,
-                    "days": Q.goods_days, "title": f"运{qty}份{GOODS[g][0]}到{s.name}",
-                    "text": _say(w, owner, s, "goods", f"{s.name}的{GOODS[g][0]}眼看就要断了。你若能运来{qty}份，我按市价收下，"
-                                 f"另有{Q.goods_bonus}金辛苦钱。", good=GOODS[g][0], qty=qty, bonus=Q.goods_bonus)
-                            + _where_to_buy(w, s, g, qty)})
     rng.shuffle(out)
     return out[:Q.offers_per_town]
+
+
+def _guild_offers(w: World, s, rng, base_id: str) -> list[dict]:
+    """运送物资 from the town's 市令: a good the market is short of (everyday goods: an errand, not a fortune)."""
+    Q = B.quests
+    cheap = [g for g in GOODS if GOODS[g][1] <= Q.goods_max_value]
+    g = min(cheap, key=lambda x: s.market.get(x, 0))
+    qty = rng.randint(Q.goods_qty[0], Q.goods_qty[1])
+    price = w.price(s, g)
+    text = (f"{s.name}市令：「城里的{GOODS[g][0]}眼看就要断了。你若能运来{qty}份，我按市价收下，"
+            f"另有{Q.goods_bonus}金辛苦钱。」")
+    return [{"id": base_id + "g", "kind": "goods", "giver": "", "town": s.id, "target": s.id,
+             "good": g, "qty": qty, "reward": int(price * qty + Q.goods_bonus), "renown": Q.goods_renown,
+             "days": Q.goods_days, "title": f"运{qty}份{GOODS[g][0]}到{s.name}",
+             "text": text + _where_to_buy(w, s, g, qty)}]
 
 
 def _where_to_buy(w: World, s, g: str, qty: int) -> str:
@@ -125,8 +156,8 @@ def accept(w: World, offer: dict) -> None:
           settlement=q["town"])
 
 
-def refuse(w: World, s) -> None:
-    w.player.setdefault("quest_refused", {})[s.id] = w.day
+def refuse(w: World, s, source: str = "lord") -> None:
+    w.player.setdefault("quest_refused", {})[f"{s.id}:{source}"] = w.day
 
 
 def _complete(w: World, q: dict, how: str = "") -> None:

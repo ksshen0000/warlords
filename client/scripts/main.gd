@@ -74,6 +74,7 @@ var toast_left := 0.0
 
 var auto_steps := 0
 var capture_path := ""
+var capture_at := -1.0
 var pending_select := ""
 var pending_report := false
 var pending_zoom := ""
@@ -96,6 +97,8 @@ const LOG_KEEP := 300                 # lines shown in the chronicle (the newest
 var _log_shown := 0
 var speed_opt: OptionButton
 var tabs: TabContainer
+var rest_btn: Button
+var land_btn: Button
 var side_panel: PanelContainer          # the information panel over the right of the map (hidden by default)
 var party_text: RichTextLabel
 var detail_text: RichTextLabel
@@ -151,6 +154,9 @@ func _parse_args() -> void:
 			auto_steps = int(a.substr(8))
 		elif a.begins_with("--capture="):
 			capture_path = a.substr(10)
+			if capture_path.contains("@"):
+				capture_at = float(capture_path.get_slice("@", 1))
+				capture_path = capture_path.get_slice("@", 0)
 		elif a.begins_with("--select="):
 			pending_select = a.substr(9)
 		elif a.begins_with("--zoom="):
@@ -270,7 +276,7 @@ func _build_ui() -> void:
 	root.add_child(map_holder)
 	map = MapViewScript.new()
 	map.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	map.hint = "左键 行军 · Shift+左键 查看 · 按住空格 等待 · 1 暂停 2 正常 3 快进 · I 物品 C 角色 P 部队 Q 差事 N 天下 K 朝议 L 编年史 · Alt 显示名字 · F 回到自己 · Esc 菜单"
+	map.hint = "左键 行军 · Shift+左键 查看 · 空格 等待 · T 扎营 · 1 暂停 2 正常 3 快进 · I 物品 C 角色 P 部队 Q 差事 N 天下 K 朝议 L 编年史 · Alt 显示名字 · F 回到自己 · Esc 菜单"
 	map.selection_changed.connect(func(_k, _i):
 		if _k != "" and _k != "player" and side_panel.visible:
 			tabs.current_tab = 1
@@ -363,6 +369,30 @@ func _build_ui() -> void:
 		b.pressed.connect(func(): cb.call())
 		head.add_child(b)
 
+	# ---- waiting in town / camp: a button to stop (Warband's waiting screen)
+	rest_btn = Button.new()
+	rest_btn.text = "  结束歇息（Esc）  "
+	rest_btn.focus_mode = Control.FOCUS_NONE
+	rest_btn.add_theme_font_size_override("font_size", 17)
+	rest_btn.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP)
+	rest_btn.offset_top = 52
+	rest_btn.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	rest_btn.visible = false
+	rest_btn.pressed.connect(func(): api.act("stop_rest"))
+	map_holder.add_child(rest_btn)
+	# ---- afloat: put ashore wherever you are (boats.py)
+	land_btn = Button.new()
+	land_btn.text = "  ⚓ 靠岸下船  "
+	land_btn.tooltip_text = "让船家就近靠岸，众人下船（到了目的码头会自动上岸进城）"
+	land_btn.focus_mode = Control.FOCUS_NONE
+	land_btn.add_theme_font_size_override("font_size", 17)
+	land_btn.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP)
+	land_btn.offset_top = 52
+	land_btn.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	land_btn.visible = false
+	land_btn.pressed.connect(func(): api.act("land"))
+	map_holder.add_child(land_btn)
+
 	# ---- the information panel: floats over the right of the map, opened on demand (N / K / L)
 	side_panel = PanelContainer.new()
 	side_panel.set_anchors_and_offsets_preset(Control.PRESET_RIGHT_WIDE)
@@ -440,6 +470,10 @@ func _build_ui() -> void:
 	settings = SettingsScript.new()
 	add_child(settings)
 	map.settings = settings
+
+
+func _resting() -> bool:
+	return player.get("resting") != null and not player.get("captive", false)
 
 
 ## The quest log (Q).
@@ -593,13 +627,15 @@ func _unhandled_input(event: InputEvent) -> void:
 		KEY_ESCAPE:
 			if side_panel.visible:
 				side_panel.visible = false
+			elif _resting():
+				api.act("stop_rest")
 			elif map.sel_kind != "":
 				map.select("", "")
 			elif _menu_open() and _menu_has("leave"):
 				api.act("leave")
 			elif _menu_open() and _menu_has("ok"):
 				api.act("ok")
-			elif _menu_open() and (menu_panel.menu.has("gear") or menu_panel.menu.type in ["training", "character", "party"]):
+			elif _menu_open() and (menu_panel.menu.has("gear") or menu_panel.menu.type in ["training", "character", "party", "talk", "companion"]):
 				api.act("back")
 			else:
 				front.show_pause()
@@ -632,8 +668,11 @@ func _unhandled_input(event: InputEvent) -> void:
 			_show_side(tabs.current_tab)
 			log_text.scroll_to_line(max(0, log_text.get_line_count() - 1))
 		KEY_T:
-			# Warband "Camp": wait here (time passes while held; tap to show the hint)
-			_toast("按住空格在此扎营等待")
+			# Warband's camp: wait right here, time running on its own; T again (or Esc, or marching off) ends it
+			if _resting():
+				api.act("stop_rest")
+			elif not _menu_open():
+				api.act("camp")
 		KEY_HOME:
 			map.fit()
 		KEY_F, KEY_TAB:
@@ -691,6 +730,8 @@ func _focus_selection() -> void:
 func _time_wanted() -> bool:
 	if not connected or _menu_open() or report_popup.visible or settings.visible or front.visible or quest_screen.visible or map_seed < 0:
 		return false
+	if _resting():
+		return true                       # waiting in town / at the inn / in camp: time runs on its own
 	var space := Input.is_key_pressed(KEY_SPACE) and not _typing()
 	if hold and not space:
 		return false
@@ -722,15 +763,34 @@ func _process(delta: float) -> void:
 			if map_seed < 0:
 				api.get_map()
 		return
+	map.covered = front.visible or quest_screen.visible or settings.visible or report_popup.visible \
+		or (menu_panel.gear_screen != null and menu_panel.gear_screen.visible) \
+		or (menu_panel.party_screen != null and menu_panel.party_screen.visible) \
+		or (menu_panel.dialog_screen != null and menu_panel.dialog_screen.visible)
 	var flowing := _time_wanted()
 	map.time_flowing = flowing
 	if flowing:
 		wait_left -= delta
 		if wait_left <= 0.0 and not api.pending():
 			if api.step(1):
-				wait_left = float(SPEEDS[speed_idx][1])
+				wait_left = float(SPEEDS[maxi(speed_idx, 3) if _resting() else speed_idx][1])
+	rest_btn.visible = _resting() and not _menu_open()
+	var boat = player.get("boat")
+	land_btn.visible = boat != null and not _menu_open()
 	if player.get("captive", false):
 		clock_label.text = "⛓ 被俘中……时间流逝"
+	elif boat != null and not _menu_open():
+		clock_label.text = "⏸ 船停在江上（2 继续 · 3 快进）" if hold else \
+			"⛵ 行船去%s · %s" % [str(boat.get("to_name", "")), SPEEDS[speed_idx][0]]
+	elif _resting():
+		var r: Dictionary = player.resting
+		var where := str(r.get("place", ""))
+		if r.get("until") != null:
+			clock_label.text = "☾ 在%s过夜……第 %d 天 %d 时动身" % [where, int(r.until) / 24, int(r.until) % 24]
+		elif where != "":
+			clock_label.text = "⏳ 在%s歇息……时间加速流逝" % where
+		else:
+			clock_label.text = "⛺ 扎营等待……时间加速流逝（T 或 Esc 结束）"
 	elif _menu_open():
 		clock_label.text = "⏸ 菜单"
 	elif settings.visible:
@@ -744,7 +804,11 @@ func _process(delta: float) -> void:
 	var ms: String = settings.status_text()
 	if ms != "":
 		clock_label.text += "　·　" + ms
-	if not flowing and capture_path != "" and not api.pending() and not map.animating() and map_seed >= 0:
+	if capture_path != "" and capture_at >= 0.0 and map_seed >= 0:
+		capture_at -= delta                 # --capture=PATH@SECONDS: shoot at that moment even if time is running
+		if capture_at < 0.0:
+			_capture()
+	elif not flowing and capture_path != "" and not api.pending() and not map.animating() and map_seed >= 0:
 		_capture()
 
 
@@ -848,6 +912,8 @@ func _on_response_inner(kind: String, data: Dictionary) -> void:
 	map.my_kingdom = player.get("kingdom")
 	map.my_fiefs = player.get("fiefs", [])
 	map.known_hideouts = player.get("known_hideouts", [])
+	var bt = player.get("boat")
+	map.boat_route = bt.get("route", []) if bt is Dictionary else []
 	if was_creating and not bool(player.get("creating", false)) and front.page == "new":
 		front.close()                       # the new game has begun
 	if was_creating and not bool(player.get("creating", false)) and state.has("parties"):
@@ -887,6 +953,15 @@ func _on_response_inner(kind: String, data: Dictionary) -> void:
 		menu_panel.close()
 	if not bool(player.get("moving", false)) and not player.get("captive", false):
 		map.follow_id = ""
+	if player.get("captive", false):
+		# a prisoner sees where they take him: the camera rides with the escort, or rests on the prison town
+		if player.get("held_in") != null and state.settlements.has(str(player.held_in)):
+			map.follow_id = ""
+			if not has_meta("held_shown") or get_meta("held_shown") != str(player.held_in):
+				set_meta("held_shown", str(player.held_in))
+				map.focus(map.settlement_pos(str(player.held_in)), maxf(map.zoom, map.close_zoom(2.0)))
+		elif player.get("captor") != null and state.parties.has(str(player.captor)):
+			map.follow_id = str(player.captor)
 	_apply_pending_actions()
 	if ai_info.get("components", []).is_empty():
 		status_label.text = "单机模式 · 规则 AI · 种子 %d" % seed
@@ -1260,7 +1335,12 @@ func _player_panel() -> String:
 		out += "等级 [b]%d[/b] · 经验 %d / %d%s\n" % [int(ch.level), int(ch.xp), int(ch.next_xp),
 			("  [color=#f2c75c]有 %d 个点数可分配（按 C）[/color]" % spare) if spare > 0 else ""]
 	if player.get("captive", false):
-		out += "[color=#ff8f8f]你正被关押，第 %d 天 %02d 时前后有机会逃脱[/color]\n" % [int(int(player.captive_until) / 24), int(player.captive_until) % 24]
+		var where := ""
+		if player.get("held_in") != null:
+			where = "关在%s的牢里" % _settle_link(str(player.held_in))
+		elif str(player.get("captor_name", "")) != "":
+			where = "被%s押着走" % str(player.captor_name)
+		out += "[color=#ff8f8f]你是俘虏，%s；第 %d 天 %02d 时前后有机会逃脱[/color]\n" % [where, int(int(player.captive_until) / 24), int(player.captive_until) % 24]
 	out += "金币 [b]%d[/b] · 名望 %d · 部队 %d/%d 人（伤 %d）· 战力 %d · 日行 %d 里 · 视野 %d 里%s\n" % [int(player.gold), int(player.renown),
 		int(p.size) + int(p.wounded), int(player.limit), int(p.wounded), int(p.power), int(p.speed),
 		int(player.get("vision", 0)), "（夜）" if player.get("night", false) else ""]

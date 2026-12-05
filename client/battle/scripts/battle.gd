@@ -56,6 +56,7 @@ func stat(k: String, n := 1) -> void:
 const CELL := 4.0
 var _slots := {}                       # agent instance id -> Vector3 (world)
 var _slot_t := 0.0
+var _slot_dt := 1.0
 var _morale_t := 0.0
 var _cmd_t := 0.0
 var _corpses: Array[Agent] = []        # recent bodies kept visible; outcomes remain on the agents
@@ -63,6 +64,7 @@ var phase := 1
 var phase_pending := false
 var _waves := [0, 0]
 var arrows: Array = []
+var volley: Array = [{}, {}]              # per side: when and where its last arrow was loosed
 var _arrow_mesh: BoxMesh
 var _capture_path := ""
 var _capture_at := 0.0
@@ -381,7 +383,13 @@ func _physics_process(dt: float) -> void:
 	_update_arrows(dt)
 	_slot_t -= dt
 	if _slot_t <= 0.0:
-		_slot_t = 1.0
+		# a column following you is re-placed often (you move); posts that stay put, once a second
+		_slot_dt = 1.0
+		for sd in 2:
+			for g in orders[sd]:
+				if orders[sd][g].get("type", "") == "follow":
+					_slot_dt = 0.3
+		_slot_t = _slot_dt
 		_assign_slots()
 	_cmd_t -= dt
 	if _cmd_t <= 0.0:
@@ -566,7 +574,9 @@ func agents_near(p: Vector3, r: float) -> Array:
 		for z in range(z0, z1 + 1):
 			var cell = _grid.get(_gkey(x, z))
 			if cell != null:
-				out.append_array(cell)
+				for o in cell:
+					if is_instance_valid(o):          # someone removed since the grid was built (town recruits)
+						out.append(o)
 	return out
 
 
@@ -659,8 +669,16 @@ func _assign_slots() -> void:
 			if not o.type in ["hold", "stand", "follow"]:
 				continue
 			if o.type == "follow" and player and player.alive():
-				o.pos = player.global_position - player.forward() * (8.0 if div != "cav" else 14.0)
-				o.facing = player.heading
+				# Warband's "follow me": the divisions trail you in order — infantry closest, the archers behind
+				# them, the horse further back; the column turns after you smoothly, not with every twitch
+				var f0 := float(o.get("facing", player.heading))
+				var moving := player.velocity.length() > 1.0 or player.speed > 1.0
+				if moving:
+					var turn := wrapf(player.heading - f0, -PI, PI)
+					f0 += clampf(turn, -1.2 * _slot_dt, 1.2 * _slot_dt) if absf(turn) < 2.4 else turn
+				o.facing = f0
+				var back: float = {"inf": 6.0, "arc": 13.0, "cav": 20.0}.get(div, 9.0)
+				o.pos = player.global_position - Vector3(-sin(f0), 0, -cos(f0)) * back
 			var lst := division_agents(s, div)
 			if lst.is_empty():
 				continue
@@ -1150,6 +1168,11 @@ func _blocked(att: Agent, tgt: Agent) -> bool:
 	return ang <= rules.num("combat", "block_angle", 75) and tgt.block_dir == att.attack_dir
 
 
+## A heavy weapon's overhead blow that a parry can't stop (Warband: "crush through"); a shield still holds.
+func _crushes(att: Agent, tgt: Agent) -> bool:
+	return bool(att.weapon().get("crush", false)) and att.attack_dir == Agent.Dir.UP and not tgt.shield_up()
+
+
 func melee_hit(att: Agent, tgt: Agent, point: Vector3, part: String, thrust: bool, early: bool, _motion: Vector3) -> void:
 	var C := "combat"
 	var w := att.weapon()
@@ -1160,6 +1183,18 @@ func melee_hit(att: Agent, tgt: Agent, point: Vector3, part: String, thrust: boo
 		att.state = Agent.STUN
 		att.state_t = 0.0
 		att.state_len = 0.2
+		return
+	if part != "horse" and _blocked(att, tgt) and _crushes(att, tgt):
+		# Warband's crush-through: a great axe brought down overhead beats a weapon's guard (not a shield)
+		stat("crush_through")
+		tgt._set_state(Agent.STUN, rules.num(C, "hit_stun", 0.45))
+		sound("clash", point)
+		if att == player or tgt == player:
+			message("破防！" if att == player else "格挡被劈开了！", Color("ffb070"))
+		var craw := float(w.get("damage", 20)) * rules.num(C, "crush_damage", 0.75) * att.damage_mult()
+		_apply(att, tgt, craw, str(w.get("dtype", "cut")), part, point, false)
+		if att.state == Agent.STRIKE:
+			att._set_state(Agent.RECOVER, att.recover_time())
 		return
 	if part != "horse" and _blocked(att, tgt):
 		stat("blocked")
@@ -1191,9 +1226,48 @@ func couch_hit(att: Agent, tgt: Agent, point: Vector3, part: String) -> void:
 	var w := att.weapon()
 	var raw := float(w.get("couch", 60)) * (1.0 + _speed_bonus(att, tgt)) * randf_range(0.9, 1.1)
 	stat("couch")
+	att.speed *= rules.num("horse", "couch_slow", 0.8)          # the shock of the blow checks the horse
+	if part != "horse" and tgt.blocking() and tgt.shield_up() and _blocked(att, tgt):
+		# Warband: only a shield turns a couched lance — it takes the blow, and the man behind it reels
+		stat("couch_shielded")
+		tgt.damage_shield(raw * rules.num("combat", "shield_couch", 0.7))
+		_effect(point, Color("ffd27a"), 8)
+		sound("shield", point, 2.0)
+		if not tgt.mounted:
+			tgt._set_state(Agent.DOWN if raw > rules.num("combat", "couch_knock", 120) else Agent.STUN,
+				rules.num("combat", "knockdown_time", 1.6) if raw > rules.num("combat", "couch_knock", 120) else 0.8)
+		if att == player or tgt == player:
+			message("盾牌挡住了骑枪！" if tgt == player else "骑枪被盾挡住了", Color("cfd6dc"))
+		return
 	if att == player:
 		message("端枪冲刺！", Color("f2c75c"))
 	_apply(att, tgt, raw, "pierce", part, point, false)
+
+
+## 顶枪: a horse ran onto a braced spear. The faster it came, the deeper the point goes; it is stopped dead,
+## the rider reels; the spearman is jolted off his stance (he must plant it again).
+func brace_hit(sp: Agent, rider: Agent) -> void:
+	var C := "combat"
+	var w := sp.weapon()
+	var closing := maxf(rider.speed, rider.velocity.length())
+	var raw := float(w.get("thrust", 30)) * (1.0 + closing / rules.num(C, "brace_speed_ref", 3.5)) * randf_range(0.9, 1.1) \
+		* sp.damage_mult()
+	stat("brace")
+	var point := rider.global_position + rider.forward() * 0.9 + Vector3(0, 1.2, 0)
+	rider.speed *= rules.num(C, "brace_stop", 0.15)
+	rider.velocity *= rules.num(C, "brace_stop", 0.15)
+	rider.couch_k = 0.0
+	sound("hit", point, 2.0)
+	_apply(sp, rider, raw, "pierce", "horse", point, false)
+	if rider.alive() and rider.state not in [Agent.DOWN, Agent.DEAD]:
+		rider._set_state(Agent.STUN, rules.num(C, "brace_rider_stun", 0.8))
+	sp.braced = false
+	if sp.alive():
+		sp._set_state(Agent.STUN, rules.num(C, "brace_recoil", 0.45))
+	if sp == player:
+		message("顶枪！战马撞在枪尖上", Color("f2c75c"))
+	elif rider == player:
+		message("战马撞上了顶起的长枪！", Color("ff9a7a"))
 
 
 func bump(att: Agent, tgt: Agent) -> void:
@@ -1664,6 +1738,8 @@ func spawn_arrow(owner: Agent, from: Vector3, vel: Vector3, dmg: float) -> void:
 			node.scale = Vector3(1.6, 1.6, 2.4) if owner.ranged.get("id", "") == "javelin" else Vector3(3.0, 3.0, 0.75)
 		add_child(node)
 	stat("arrows")
+	if is_instance_valid(owner):
+		volley[owner.side] = {"t": time, "pos": from}     # shields go up on the other side (BattleAI._defend)
 	arrows.append({"origin": from, "pos": from, "vel": vel, "owner": owner, "dmg": dmg, "life": rules.num("ranged", "arrow_life", 6.0),
 		"node": node, "stuck": false})
 	if arrows.size() > 500:
@@ -1792,8 +1868,14 @@ func _shield_stops(tgt: Agent, v: Vector3, part: String) -> bool:
 		return false
 	if ang > rules.num("combat", "shield_angle", 100):
 		return false
-	# a raised shield always stops it; otherwise the shield on the arm catches about half
-	return tgt.blocking() or randf() < 0.55 + float(tgt.char_stats.get("shield", 0.0))     # 盾术
+	# a raised shield always stops it; otherwise the shield on the arm covers part of the body, more the
+	# bigger it is (大橹 more than a round shield), and never the head
+	if tgt.blocking():
+		return true
+	if part == "head":
+		return false
+	var cover := rules.num("combat", "shield_cover", 0.3) + float(tgt.shield.get("size", 0.55)) * 0.5
+	return randf() < cover + float(tgt.char_stats.get("shield", 0.0))     # 盾术
 
 
 # ------------------------------------------------------------------ results

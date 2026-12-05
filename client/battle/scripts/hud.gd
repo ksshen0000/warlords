@@ -221,9 +221,22 @@ func _draw() -> void:
 		canvas.draw_colored_polygon(PackedVector2Array([tip, base + perp, base - perp]), col)
 		if p.state == Agent.READY and p.state_t >= p.ready_time():
 			canvas.draw_arc(c, 40, 0, TAU, 32, Color(GOLD, 0.6), 2.0, true)
+	if not p.mounted and str(p.weapon().get("kind", "")) == "polearm" and not p.using_ranged:
+		_t(c + Vector2(0, 62), "顶枪中！" if p.braced else "按住 B 顶枪", 16, GOLD if p.braced else Color(1, 1, 1, 0.45), true)
+	if p.mounted and str(p.weapon().get("kind", "")) == "lance" and not p.using_ranged:
+		# the couched lance: asked for (X), coming down, level and deadly
+		var txt := "X 端枪冲锋"
+		var cc := Color(1, 1, 1, 0.45)
+		if p.couch_k >= 1.0:
+			txt = "骑枪已端平！"
+			cc = GOLD
+		elif p.couch_req:
+			txt = "端枪：马速不够" if p.couch_k <= 0.0 else "放平骑枪……"
+			cc = Color("e0b070")
+		_t(c + Vector2(0, 62), txt, 16, cc, true)
 	if _marker > 0.0:
 		_t(c + Vector2(0, -46), _marker_txt, 16, Color(1, 0.85, 0.5, _marker / 0.6), true)
-	_t(Vector2(c.x, vs.y - 14), "鼠标方向+左键 攻击（往哪看就往哪砍：往下看劈向下方）· 右键 格挡 · 1/2/3/0 选兵 F1-F9 下令 · Tab 撤离 · Esc 释放鼠标", 13, Color(1, 1, 1, 0.5), true)
+	_t(Vector2(c.x, vs.y - 14), "甩动鼠标定方向+左键 攻击（往哪看就往哪砍）· 右键 格挡 · X 端枪 · 1/2/3/0 选兵 F1-F9 下令 · Tab 撤离 · Esc 释放鼠标", 13, Color(1, 1, 1, 0.5), true)
 
 
 func show_result(r: Dictionary) -> void:

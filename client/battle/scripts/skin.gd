@@ -105,7 +105,8 @@ static func material(look: Dictionary) -> StandardMaterial3D:
 
 
 # ------------------------------------------------------------------ painting
-## look: {coat (html colour), culture, body (armour tier 0-4), head (helmet tier 0-4), var (0-3), civ (bool)}
+## look: {coat (html colour), culture, body (armour tier 0-4), head (helmet tier 0-4), var (0-3), civ (bool),
+##        rank ("" / "lord" / "ruler"), court (bool: an audience, not a battle)}
 static func paint(look: Dictionary) -> Image:
 	var img := Image.create(SIZE, SIZE, false, Image.FORMAT_RGBA8)
 	img.fill(Color(0, 0, 0, 0))
@@ -120,6 +121,17 @@ static func paint(look: Dictionary) -> Image:
 	var hair: Color = [Color("1b1714"), Color("2a201a"), Color("15120f"), Color("3a2c22")][(vr + 1) % 4]
 	var trousers := Color("3b3530") if body >= 2 else Color("6a5e4c")
 	var steppe: bool = culture in ["rou", "yan"]
+	var rank := str(look.get("rank", ""))
+	var court: bool = bool(look.get("court", false))
+	var civil := rank == "civil"                         # an official (市令, steward): a plain robe, a black cap
+	var robed := (rank == "ruler" and court) or civil    # the ruler at an audience: crown and court robe
+	var gilt := rank == "ruler" and not court            # the ruler in the field: gilded armour
+	var gold := Color("d8b45a")
+	var robe := coat.darkened(0.12)
+	if civil:
+		robe = coat.lerp(Color("2c3038"), 0.6)            # an official's sober robe, a hint of his lord's colour
+	if robed:
+		trousers = robe                                   # the robe falls to the feet
 
 	# ---- head: skin, hair (topknot for the Han, braids / shaved crown for the steppe), a face
 	var hf := faces("head")
@@ -150,8 +162,30 @@ static func paint(look: Dictionary) -> Image:
 	# ---- helmet / headgear (outer layer)
 	var hl := faces("helm")
 	var iron := Color("7c7f82")
-	if head >= 2:
+	if civil:
+		var lac2 := Color("16120f")                       # 进贤冠: black lacquered cap
+		_fill(img, hl.top, lac2)
+		for side in ["left", "right", "back", "front"]:
+			_fill(img, hl[side], lac2, 0, 0, 8, 2)
+	elif robed:
+		if steppe:
+			# a khan's cap: sable, a band of gold
+			var sable := Color("3a2a1e")
+			_fill(img, hl.top, sable)
+			for side in ["left", "right", "back", "front"]:
+				_fill(img, hl[side], sable, 0, 0, 8, 3)
+				_fill(img, hl[side], gold, 0, 3, 8, 1)
+		else:
+			# 通天冠's black lacquered base over the hair (the crown itself is a block: rig.gd)
+			var lac := Color("16120f")
+			_fill(img, hl.top, lac)
+			for side in ["left", "right", "back", "front"]:
+				_fill(img, hl[side], lac, 0, 0, 8, 2)
+			_fill(img, hl.front, gold, 3, 1, 2, 1)
+	elif head >= 2:
 		var hc := iron if head >= 3 else iron.darkened(0.15)
+		if gilt:
+			hc = Color("b89a48")
 		_fill(img, hl.top, hc)
 		for side in ["left", "right", "back"]:
 			_fill(img, hl[side], hc, 0, 0, 8, 3 if head == 2 else 6)       # 顿项: the neck guard hangs down
@@ -184,7 +218,7 @@ static func paint(look: Dictionary) -> Image:
 	# ---- torso: a cross-collared robe (交领), a belt
 	var tf := faces("torso")
 	for k in tf:
-		_cloth(img, tf[k], coat, vr)
+		_cloth(img, tf[k], robe if robed else coat, vr)
 	_fill(img, tf.top, coat.darkened(0.1))
 	var tr: Rect2i = tf.front
 	for y in 7:
@@ -199,6 +233,17 @@ static func paint(look: Dictionary) -> Image:
 		_fill(img, tf[k], coat.darkened(0.14), 0, 9, tf[k].size.x, 1)
 		_fill(img, tf[k], coat.lightened(0.12), 0, 11, tf[k].size.x, 1)      # stitched robe hem
 	_px(img, tr, 3, 8, Color("b8a050"))                                    # buckle
+	if robed and not civil:
+		for y in 8:                                                         # gold-edged collar, a jade belt
+			_px(img, tr, clampi(1 + y, 0, 7), y, gold)
+		for k in ["front", "back", "left", "right"]:
+			_fill(img, tf[k], Color("8fbf9f"), 0, 8, tf[k].size.x, 1)
+			for x in range(0, tf[k].size.x, 2):
+				_px(img, tf[k], x, 8, Color("d9e8d0"))
+			_fill(img, tf[k], gold.darkened(0.2), 0, 11, tf[k].size.x, 1)      # embroidered hem
+		if steppe:
+			for k in ["front", "back", "left", "right"]:
+				_fill(img, tf[k], Color("7a5a3a"), 0, 0, tf[k].size.x, 1)      # fur trim at the neck
 	# pelvis: the robe's skirt
 	var pf := faces("pelvis")
 	for k in pf:
@@ -225,10 +270,14 @@ static func paint(look: Dictionary) -> Image:
 		_fill(img, af.top, lam, 0, 0, 8, 4)
 		_fill(img, af.front, lam.darkened(0.35), 0, 1, 8, 1)                    # shoulder straps (裲裆)
 		if body >= 4:
+			var disc := Color("e8c860") if gilt else Color("d8dce0")
 			for c in [Vector2i(2, 4), Vector2i(5, 4)]:                         # 明光铠: the bright round chest plates
-				_fill(img, af.front, Color("d8dce0"), c.x - 1, c.y - 1, 2, 2)
+				_fill(img, af.front, disc, c.x - 1, c.y - 1, 2, 2)
 				_px(img, af.front, c.x - 1, c.y - 1, Color("ffffff"))
 			_fill(img, af.front, Color("b8a050"), 3, 8, 2, 1)
+			if rank != "":
+				for k in ["front", "back", "left", "right"]:
+					_fill(img, af[k], gold if gilt else Color("b8a050").darkened(0.2), 0, 0, af[k].size.x, 1)   # gilt edge
 
 	# ---- arms: sleeves, the hand at the end (and shoulder plates over armour)
 	for part in ["uarm", "farm"]:
@@ -238,7 +287,7 @@ static func paint(look: Dictionary) -> Image:
 		if part == "farm":
 			for k in ["front", "back", "left", "right"]:
 				_fill(img, ff[k], skin, 0, 6, 3, 2)
-				_fill(img, ff[k], coat.lightened(0.25), 0, 5, 3, 1)               # cuff
+				_fill(img, ff[k], gold if robed and not civil else coat.lightened(0.25), 0, 5, 3, 1)     # cuff
 			_fill(img, ff.bottom, skin)
 			if body >= 3:
 				for k in ["front", "back", "left", "right"]:
@@ -257,7 +306,7 @@ static func paint(look: Dictionary) -> Image:
 			_cloth(img, ff[k], trousers, vr)
 		if part == "shin":
 			for k in ["front", "back", "left", "right"]:
-				if body <= 2 and not steppe:
+				if body <= 2 and not steppe and not robed:
 					for y in range(0, 5, 2):
 						_fill(img, ff[k], trousers.lightened(0.25), 0, y, 4, 1)
 				_fill(img, ff[k], boot, 0, 5, 4, 3)

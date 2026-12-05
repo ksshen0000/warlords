@@ -292,7 +292,17 @@ def menu(w: World, pend: dict) -> dict:
         opts.append(_opt("chat", "眼下怎么看？"))
         opts.append(_opt("dismiss", f"让{c['name']}离队（装备随人带走）"))
     opts.append(_opt("back", "返回"))
-    return {"type": "companion", "id": c["id"], "title": c["name"], "text": "\n".join(lines), "options": opts}
+    lo = None
+    if c["state"] == "party":
+        from . import gear as G
+        try:
+            lo = G.loadout(w, c["id"])
+        except Exception:
+            lo = None
+    portrait = {"troop": c.get("troop", "zhou_t1"), "loadout": lo, "color": "#7a6a52", "name": c["name"],
+                "role": c.get("title", ""), "persona": "", "rel": None}
+    return {"type": "companion", "id": c["id"], "title": c["name"], "text": "\n".join(lines), "options": opts,
+            "portrait": portrait}
 
 
 def _opt(oid: str, label: str, enabled: bool = True, hint: str = "") -> dict:

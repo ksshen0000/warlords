@@ -43,6 +43,9 @@ bump_knock_speed = 5.0        # 马速到这里（真正冲起来）就一定把
 bump_slow = 0.45              # 冲进人群后马速只剩这么多（骑兵陷进步兵阵里就危险了）
 radius = 0.55
 barded_armor = 28             # 具装马的护甲
+couch_lower = 0.45            # 端枪：骑枪从竖着放到端平要多久（秒），端平之后才有冲刺伤害
+couch_turn = 1.1              # 端着枪转向超过这个角速度（弧度/秒），枪就抬起来了（战团：端枪只能直冲）
+couch_slow = 0.8              # 骑枪刺中后马速只剩这么多
 
 [combat]
 switch_time = 0.55            # 换武器（收起一件、拔出另一件）要多久（秒）：期间不能出手、不能格挡
@@ -65,17 +68,27 @@ block_angle = 75              # 兵器格挡：只能挡住正面这个半角内
 shield_angle = 100            # 盾牌：正面这个半角内的攻击（任何方向）和箭都能挡
 back_shield_angle = 55        # 盾背在背上时（手里是弓弩或双手兵器）：正后方这个半角内射来的箭
 back_shield_chance = 0.6      #   有这么大概率被背上的盾挡住（不挡头，也不挡近战）
+shield_cover = 0.3            # 盾挎在臂上没举起时挡住正面来箭的概率 = 这个 + 盾的大小×0.5（不挡头）；举盾则全挡
 shield_cut = 1.0              # 盾牌损耗 = 被挡下的伤害 × 这些倍率：砍
 shield_axe = 1.8              #   长斧（劈盾最狠）
 shield_blunt = 1.3            #   钝器
 shield_thrust = 0.6           #   刺击（难以劈开盾牌）
 shield_arrow = 0.5            #   箭矢
+shield_couch = 0.7            #   端枪冲刺（只有举起的盾能挡住端平的骑枪）
+couch_knock = 120             # 端枪冲刺被盾挡住时，冲击力超过这个会把持盾的人撞倒（否则只是踉跄）
 block_stun = 0.6              # 攻击被挡住后，攻击方的硬直  （最初 0.4，两次放缓）
 hit_stun = 0.7               # 挨打后的硬直（会打断自己的攻击）  （最初 0.45，两次放缓）
 knockdown_damage = 34         # 单次伤害超过这个会被打倒在地
 knockdown_time = 2.2  # （最初 1.6，两次放缓）
 wounded_chance = 0.4          # 倒下的士兵有这么大概率只是重伤（钝器打倒一律算重伤）
 friendly_fire = 0.5           # 误伤友军的伤害倍率
+crush_damage = 0.75           # 破防时砍进去的伤害比例
+brace_min_speed = 3.2         # 顶枪：马速（米/秒）超过这个冲到顶起的枪尖上才算
+brace_angle = 40              # 顶枪只挡正前方这个半角内冲来的马
+brace_speed_ref = 3.5         # 顶枪伤害 = 刺击伤害 × (1 + 马速/这个值)：疾驰（7）时约三倍，几乎一枪捅死一匹马
+brace_stop = 0.15             # 撞上枪尖后马速只剩这么多（硬生生被顶住）
+brace_rider_stun = 0.8        # 骑手被震得发懵（秒）
+brace_recoil = 0.45           # 持枪的人也被撞得一晃（秒），要重新顶枪
 
 [armor]
 # 实际伤害 = (原始伤害 - 护甲 × soak) × (1 - 护甲 × reduce%)；按伤害类型不同
@@ -115,6 +128,11 @@ reaction_per_tier = -0.03
 attack_cooldown = 0.75        # 两次攻击之间的间隔（+随机）  （最初 0.35，两次放缓）
 archer_range = 85             # 射手开火距离
 archer_min_range = 9          # 敌人近到这个距离就换近战
+archer_charge_range = 0.6     # 弓手冲锋时走到射程的这个比例以内才停下放箭（战团：走近了再射，射得准）
+archer_slot_slack = 3.0       # 驻守 / 跟随时离自己的位置超过这么远就收弓赶路（跟随 ×1.5）
+brace_look = 16.0             # 持长枪的步兵在这个距离内看到骑兵直冲自己就顶枪
+brace_base = 0.45             # 看到骑兵冲来能及时顶枪的基础概率（每级兵 +0.12）
+shield_up_secs = 3.0          # 敌方最近一次放箭后多少秒内，没在近战的持盾兵会举盾
 spacing = 1.15                # 列阵时每人间距
 crowd = 3                     # 同时围攻一个敌人的最多人数（超过的会找别人）
 cav_pass = 14                 # 骑兵冲过目标后，再跑出这么远才回马
@@ -204,6 +222,7 @@ thrust = 0
 dtype = "cut"
 reach = 1.7
 speed = 0.8
+crush = true                  # 破防：上劈时兵器格挡挡不住（仿战团的 crush through），只有盾能挡
 
 [weapons.spear]
 name = "长矛"

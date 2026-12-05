@@ -123,7 +123,7 @@ func _resolve(entry, table: String) -> Dictionary:
 func loadout(tid: String, override: Dictionary = {}) -> Dictionary:
 	var lo: Dictionary = cfg.get("loadout", {})
 	var spec: Dictionary = {}
-	if not override.is_empty():
+	if not override.is_empty() and not override.get("extends_troop", false):
 		spec = override
 	elif lo.get("troops", {}).has(tid):
 		spec = lo.troops[tid]
@@ -144,6 +144,12 @@ func loadout(tid: String, override: Dictionary = {}) -> Dictionary:
 				if dflt.has(k2):
 					spec = dflt[k2]
 					break
+	if override.get("extends_troop", false):
+		# a lord's dress over his troop's kit: the troop's weapons and armour, his own look (rank)
+		spec = spec.duplicate(true)
+		for k in override:
+			if k != "extends_troop":
+				spec[k] = override[k]
 	var armor := int(spec.get("armor", 0))
 	var out := {"melee": [], "ranged": {}, "shield": {}, "armor": armor, "head_armor": int(spec.get("head_armor", armor)),
 		"horse": str(spec.get("horse", "")), "look": spec.get("look", {}), "char": spec.get("char", {})}
@@ -156,9 +162,9 @@ func loadout(tid: String, override: Dictionary = {}) -> Dictionary:
 			out.melee.append(w)
 	if out.melee.is_empty():
 		out.melee.append(weapon("club"))
-	if spec.has("ranged"):
+	if spec.has("ranged") and str(spec.ranged) != "":
 		out.ranged = _resolve(spec.ranged, "weapons")
-	if spec.has("shield"):
+	if spec.has("shield") and str(spec.shield) != "":
 		out.shield = _resolve(spec.shield, "shields")
 	# the weapon slots in order ("m0", "r", "s"…): the player's from his equipment screen; troops: melee, then ranged
 	var order: Array = spec.get("order", [])

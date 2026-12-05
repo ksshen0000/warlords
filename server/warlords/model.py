@@ -309,7 +309,7 @@ class World:
                     "prisoners": sum(p.prisoners.values()), "gold": round(p.gold),
                     "cargo": {k: v for k, v in p.cargo.items() if v}, "mode": p.mode,
                     "order": p.order, "target_pos": tgt, "inside": p.inside, "army": p.army,
-                    "speed": round(party_speed(self, p) * 24)}
+                    "speed": round(party_speed(self, p) * 24), "boat": bool(p.memo.get("boat"))}
 
         def settlement(s: Settlement):
             d = {"id": s.id, "name": s.name, "kind": s.kind, "pos": s.pos, "culture": s.culture,

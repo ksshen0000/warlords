@@ -156,6 +156,10 @@ def move(w: World, target: dict) -> dict:
         return {"ok": False, "message": "先处理当前的菜单"}
     if captive(w):
         return {"ok": False, "message": "你还是俘虏"}
+    from . import boats as BT
+    if BT.sailing(p):
+        return {"ok": False, "message": "船正在江上走：要下船，先点「靠岸」"}
+    w.player.pop("resting", None)                # marching off ends any waiting
     if p.mode == "siege":
         s = w.settlements.get(p.memo.pop("siege", None))
         w.log("player", f"你撤围离开了{s.name if s else '城下'}", player=True)
@@ -172,6 +176,9 @@ def move(w: World, target: dict) -> dict:
         x = min(max(float(target["pos"][0]), 1.0), W - 1.0)
         y = min(max(float(target["pos"][1]), 1.0), H - 1.0)
         x, y = w.terrain.nearest_passable(x, y, 4)
+        x, y = _reachable_near(w, p, x, y)
+        if x is None:
+            return {"ok": False, "message": "那里去不了"}
         M.set_point(p, x, y)
     elif kind == "place" and target.get("id") in w.settlements:
         s = w.settlements[target["id"]]
@@ -201,6 +208,17 @@ def after_move(w: World) -> None:
         return
     if not captive(w) and not (w.player.get("pending") or {}).get("type") == "create":
         _spot(w, p)
+    from . import boats as BT
+    _river_pirates_leave(w)
+    if BT.sailing(p):
+        if captive(w):
+            BT.land(w, p, quiet=True)
+        elif not w.player.get("pending"):
+            BT.pirates(w, p)
+            return
+    if captive(w):
+        _carried(w, p)
+    _resting(w, p)
     if w.player.get("captive_until") and w.hour >= w.player["captive_until"]:
         _escape(w)
         return
@@ -226,6 +244,18 @@ def after_move(w: World) -> None:
             w.player["pending"] = {"type": "encounter", "party": q.id, "initiator": "player"}
     elif M.arrived(w, p):
         _stop(p)
+
+
+def _river_pirates_leave(w: World) -> None:
+    """江贼 that came alongside by boat row off again once the encounter is over (they have no lair on land)."""
+    pend = w.player.get("pending") or {}
+    for q in list(w.parties.values()):
+        if q.memo.get("river") and pend.get("party") != q.id:
+            q.memo["river_age"] = q.memo.get("river_age", 0) + 1
+            if q.memo["river_age"] > 1:
+                from .common import destroy_party
+                q.memo.pop("beaten_by_player", None)
+                destroy_party(w, q)
 
 
 def _spot(w: World, p: Party) -> None:
@@ -370,23 +400,28 @@ def menu(w: World) -> dict | None:
     if kind == "quest":
         from . import quests as Q
         s = w.settlements[pend["town"]]
-        offers = Q.offers(w, s)
+        src = pend.get("source", "lord")
+        offers = Q.offers(w, s, src)
         if not offers:
             return {"type": "notice", "title": "眼下没有差事", "text": "", "options": [_opt("back", "返回")]}
-        owner = w.heroes[s.owner]
-        lines = [f"{owner.name}（{kingdom_name(w, owner.kingdom)}）对你的好感 {owner.rel(PID):+d}", ""]
+        if src == "guild":
+            lines = [f"{s.name}市令管着城里的市集与仓廪。", ""]
+        else:
+            owner = w.heroes[s.owner]
+            lines = [f"{owner.name}（{kingdom_name(w, owner.kingdom)}）对你的好感 {owner.rel(PID):+d}", ""]
         opts = []
         for o in offers:
             lines.append(o["text"])
             opts.append(_opt("accept", f"接下：{o['title']}（赏{o['reward']}金，名望+{o['renown']}，限{o['days']}天）",
                              hint="", choice=o["id"]))
         opts.append(_opt("back", "都不接，告辞"))
-        return {"type": "quest", "title": f"{s.name}·差事", "text": "\n".join(lines), "options": opts}
+        pt = clerk_portrait(w, s) if src == "guild" else hero_portrait(w, w.heroes[s.owner], court=True)
+        return {"type": "quest", "title": f"{s.name}·差事", "text": "\n".join(lines), "options": opts, "portrait": pt}
     if kind == "request_fief":
         s = w.settlements[pend["settlement"]]
         r = w.heroes[w.kingdoms[s.faction].ruler] if s.faction in w.kingdoms else None
         rel = r.rel(PID) if r else 0
-        return {"type": "request_fief", "title": f"攻下{s.name}",
+        return {"type": "request_fief", "title": f"攻下{s.name}", **({"portrait": hero_portrait(w, r)} if r else {}),
                 "text": f"{s.name}已破，朝议即将商议它的归属。你是攻城功臣之一。\n"
                         f"可以当面向{r.name if r else '君主'}请封此城（他对你的好感 {rel:+d}；你现有封地{len(w.fiefs_of(PID))}处）。",
                 "options": [_opt("request", f"当面请封{s.name}"), _opt("ok", "不必了，听凭朝议")]}
@@ -398,7 +433,7 @@ def menu(w: World) -> dict | None:
             from .common import nearest_settlement
             s = nearest_settlement(w, lp.pos, lambda s: s.kind in ("town", "castle"))
             where = f"，大军眼下在{s.name}一带（约{dist(lp.pos, p.pos):.0f}里）" if s else ""
-        return {"type": "summon", "title": f"{h.name}召集诸将", "options": [
+        return {"type": "summon", "title": f"{h.name}召集诸将", "portrait": hero_portrait(w, h, court=False), "options": [
                     _opt("follow_army", f"应召，随{h.name}出征（一路跟随，围城时自动加入）"),
                     _opt("decline", f"这次不去（{h.name}会不高兴）")],
                 "text": f"{h.name}召集{kingdom_name(w, h.kingdom)}诸将出征{where}。作为{kingdom_name(w, h.kingdom)}之臣，你被点了名。\n"
@@ -427,12 +462,38 @@ def menu(w: World) -> dict | None:
                 "text": f"{st['sides'][0]['name']}（{sum(st['sides'][0]['troops'].values())}人） 对阵 "
                         f"{st['sides'][1]['name']}（{sum(st['sides'][1]['troops'].values())}人）",
                 "options": [_opt("autoresolve", "改为让部下作战（自动结算）")]}
+    if kind == "boat":
+        return _boat_menu(w, p, w.settlements[pend["id"]])
     if kind == "captive":
         h = w.heroes.get(pend["hero"])
         if h is None or h.captive_of != "__player":
             return {"type": "notice", "title": "俘虏已不在你手中", "text": "", "options": [_opt("ok", "继续")]}
         return _captive_menu(w, p, h)
     return None
+
+
+def _boat_menu(w: World, p, s) -> dict:
+    """The landing: where the boatmen will take you, how long, for how much (boats.py)."""
+    from . import boats as BT
+    ds = BT.destinations(w, p, s.id)
+    river = BT.ways(w).river_name(BT.ways(w).ports[s.id])
+    men = T.healthy(p.troops) + T.wounded(p.troops) + 1
+    lines = [f"{s.name}的码头泊着几条{river}上的大船，船家在岸边吆喝生意。",
+             f"你的人马连同伤员共 {men} 人（骑兵一骑占两人的地方）；船资按人头和路程算，顺流快、逆流慢。",
+             "船上的日子照常流逝，陆上的军队拦不住你；但江上不太平，可能遇上江贼。半路也可以靠岸下船。"]
+    opts = []
+    for d in ds:
+        when = f"{d['hours']:.0f}个时辰" if d["hours"] < 24 else f"{d['hours'] / 24:.1f}天"
+        flow = "顺流" if d["down"] else "逆流"
+        hostile = d["faction"] in w.kingdoms and w.at_war(side(w), d["faction"])
+        kind = {"town": "城", "castle": "堡", "village": "村"}.get(d["kind"], "")
+        opts.append(_opt("sail", f"{flow}去{d['name']}（{kind}·{d['river']}，{when}，船资{d['fare']}金）"
+                                 + ("　敌境" if hostile else ""),
+                         p.gold >= d["fare"], "" if p.gold >= d["fare"] else "钱不够", choice=d["id"]))
+    if not opts:
+        lines.append("\n眼下没有船去别处。")
+    opts.append(_opt("back", "回城里去" if s.kind != "village" else "回村里去"))
+    return {"type": "boat", "id": s.id, "title": f"{s.name}·码头", "text": "\n".join(lines), "options": opts}
 
 
 def _assault_menu(w: World, p, s) -> dict:
@@ -511,7 +572,11 @@ def _captive_menu(w: World, p: Party, h) -> dict:
     opts.append(_opt("execute", f"斩首（声望{B.capture.execute_renown:+d}，威名+{B.capture.execute_dread}，"
                                 f"{k.name}举国与其同族都会恨你）", bool(others), "" if others else "此国再无他人，杀之无益"))
     opts.append(_opt("leave", "暂且关押"))
-    return {"type": "captive", "hero": h.id, "title": f"处置俘虏：{h.name}", "text": "\n".join(lines), "options": opts}
+    pt = hero_portrait(w, h, court=False)
+    pt["loadout"] = dict(pt.get("loadout", {}), melee=["fists"], shield="", ranged="")    # disarmed
+    pt["role"] = "阶下囚 · " + pt.get("role", "")
+    return {"type": "captive", "hero": h.id, "title": f"处置俘虏：{h.name}", "text": "\n".join(lines), "options": opts,
+            "portrait": pt}
 
 
 def _captive_act(w: World, p: Party, h, action: str) -> dict:
@@ -662,9 +727,17 @@ def _settlement_menu(w: World, p: Party, s) -> dict:
     for q in Q.deliverable(w, s):
         opts.append(_opt("deliver", f"交付{q['qty']}份{GOODS[q['good']][0]}（差事：{q['title']}）", choice=q["id"]))
     if s.kind in ("town", "castle") and owner:
-        n = len(Q.offers(w, s))
+        if Q.lord_present(w, s):
+            n = len(Q.offers(w, s))
+            if n:
+                opts.append(_opt("quests", f"向{owner.name}打听差事（{n}件）", choice="lord"))
+        else:
+            # Warband: the lord gives work in his hall, not in his absence
+            opts.append(_opt("quests", f"向{owner.name}打听差事", False, Q.lord_whereabouts(w, s) + "，无从讨差事", choice="lord"))
+    if s.kind == "town":
+        n = len(Q.offers(w, s, "guild"))
         if n:
-            opts.append(_opt("quests", f"向{owner.name}打听差事（{n}件）"))
+            opts.append(_opt("quests", f"向市令打听运货的活计（{n}件）", choice="guild"))
     if s.kind in ("town", "castle"):
         for h in captives(w)[:4]:
             opts.append(_opt("captive", f"提审被你关押的{h.name}（{kingdom_name(w, h.kingdom)}）", hero=h.id))
@@ -679,7 +752,13 @@ def _settlement_menu(w: World, p: Party, s) -> dict:
         opts.insert(0, _opt("manage", "处理封地事务（守军、城防、赈济）" if s.kind != "village" else "处理食邑事务（修渠垦田）"))
     from . import walk as WK
     opts.append(_opt("walk", WK.label(s)))
-    opts.append(_opt("rest", "进城休整（按住空格等待，伤员恢复更快）" if s.kind != "village" else "在村里歇脚（按住空格等待）"))
+    from . import boats as BT
+    if BT.is_port(w, s.id):
+        opts.append(_opt("boat", "到码头雇船（沿江河行船）", not w.player.get("following"), "随军途中" if w.player.get("following") else ""))
+    # Warband's "wait here for some time": time runs on its own (fast) until you stop it
+    opts.append(_opt("rest", "在城中歇息（时间加速流逝，伤员恢复更快）" if s.kind != "village" else "在村里歇脚（时间加速流逝）"))
+    if _night(w):
+        opts.append(_opt("overnight", {"town": "在客栈过夜，住到天亮", "castle": "在堡中过夜，住到天亮"}.get(s.kind, "在村里借宿，住到天亮")))
     opts.append(_opt("leave", "离开"))
     m.update(text="\n".join(lines), options=opts)
     return m
@@ -689,7 +768,7 @@ def _encounter_menu(w: World, p: Party, q: Party, initiator: str) -> dict:
     if q.kind == "refugee":
         lines, opts = _refugee_menu_lines(w, p, q)
         return {"type": "encounter", "party": q.id, "initiator": initiator, "title": q.name,
-                "text": "\n".join(lines), "options": opts}
+                "text": "\n".join(lines), "options": opts, "portrait": party_portrait(w, q)}
     hostile = w.hostile(p, q)
     names = {"lord": "将军部曲", "caravan": "商队", "villager": "村民", "bandit": "匪寇", "hunter": "游侠",
              "merc": "义从"}
@@ -704,7 +783,7 @@ def _encounter_menu(w: World, p: Party, q: Party, initiator: str) -> dict:
             lines.append(f"「{h.last_speech}」")
     opts = []
     if initiator == "them":
-        lines.insert(0, "【对方截住了你！】")
+        lines.insert(0, "【江贼的快船靠了上来，船家缩进了舱里！】" if q.memo.get("river") else "【对方截住了你！】")
         opts.append(_opt("fight3d", "亲自上阵迎战（进入战场）", T.healthy(p.troops) > 0))
         opts.append(_opt("fight", "让部下迎战（自动结算）"))
         their_speed = party_speed(w, q)
@@ -728,7 +807,39 @@ def _encounter_menu(w: World, p: Party, q: Party, initiator: str) -> dict:
             opts.append(_opt("talk", f"与{who}交谈", hero=q.hero))
         opts.append(_opt("leave", "离开"))
     return {"type": "encounter", "party": q.id, "initiator": initiator, "title": who, "text": "\n".join(lines),
-            "options": opts}
+            "options": opts, "portrait": party_portrait(w, q)}
+
+
+def hero_portrait(w: World, h, court: bool = True) -> dict:
+    """Who you are speaking to, for the conversation screen: his figure dressed by rank, name and standing."""
+    from . import warfare as WF
+    k = w.kingdoms.get(h.kingdom)
+    if k is None:
+        return {"troop": f"{h.culture}_cav4", "color": "#7a6a52", "name": h.name, "role": "", "persona": h.persona}
+    role = f"{k.name}{TITLES.get(k.id, '君主')}" if k.ruler == h.id else f"{k.name}将军"
+    return {"troop": f"{h.culture}_cav4", "color": k.color, "name": h.name, "role": role,
+            "persona": h.persona, "rel": h.rel(PID), "loadout": WF.rank_outfit(w, h, court=court)}
+
+
+def party_portrait(w: World, q: Party) -> dict:
+    """A party without a lord: its best man speaks for it."""
+    if q.hero and q.hero in w.heroes:
+        return hero_portrait(w, w.heroes[q.hero], court=False)
+    best = max((t for t, n in q.troops.items() if n[0] > 0 and t in TROOPS),
+               key=lambda t: TROOPS[t].get("tier", 0), default="")
+    color = w.kingdoms[q.faction].color if q.faction in w.kingdoms else "#6a5a48"
+    roles = {"caravan": "商队领队", "villager": "村中长老", "bandit": "匪首", "hunter": "游侠头领", "merc": "义从首领",
+             "refugee": "流民头领"}
+    return {"troop": best or "zhou_t1", "color": color, "name": q.name, "role": roles.get(q.kind, "")}
+
+
+def clerk_portrait(w: World, s) -> dict:
+    """A town's 市令 / a castle's steward: a civil official in a plain robe."""
+    k = w.kingdoms.get(s.faction)
+    cult = k.culture if k else s.culture
+    return {"troop": f"{cult}_t1", "color": k.color if k else "#7a6a52", "name": f"{s.name}市令", "role": "掌市集仓廪",
+            "loadout": {"melee": ["fists"], "armor": 0, "head_armor": 0, "shield": "", "ranged": "",
+                        "look": {"rank": "civil", "court": True, "body": 0, "head": 0}}}
 
 
 def _talk_menu(w: World, p: Party, h) -> dict:
@@ -755,8 +866,10 @@ def _talk_menu(w: World, p: Party, h) -> dict:
             opts.append(_opt("renounce", "解除契约 / 脱离该国" + ("（会失去封地）" if me_k else "")))
     opts.append(_opt("back", "告辞"))
     chat = w.player["chats"].get(h.id, [])[-12:]
+    # Warband's conversation screen: the person, his name and standing, then what is said
+    portrait = hero_portrait(w, h, court=True)
     return {"type": "talk", "hero": h.id, "title": f"与{h.name}交谈", "text": "\n".join(lines),
-            "options": opts, "chat": chat}
+            "options": opts, "chat": chat, "portrait": portrait}
 
 
 def _flee_chance(w: World, p: Party, q: Party) -> float:
@@ -782,6 +895,24 @@ def act(w: World, action: str, data: dict) -> dict:
             return {"ok": False, "message": "现在不能查看角色"}
         w.player["pending"] = {"type": "character", "who": str(data.get("who", "player")), "back": pend}
         return {"ok": True}
+    if action == "stop_rest":
+        r = w.player.pop("resting", None)
+        if r and r.get("id") in w.settlements and p and p.inside == r["id"]:
+            w.player["pending"] = {"type": "settlement", "id": r["id"]}       # back to the town menu
+        return {"ok": True}
+    if action == "land":
+        from . import boats as BT
+        if p is None or pend or not BT.sailing(p):
+            return {"ok": False, "message": "你不在船上"}
+        return BT.land(w, p)
+    if action == "camp":
+        # Warband's camp: wait right here, time running on its own, until you march off or stop it
+        if p is None or pend or captive(w) or p.inside or p.memo.get("boat"):
+            return {"ok": False, "message": "在船上，没法扎营" if p and p.memo.get("boat") else "现在不能扎营"}
+        p.target = None
+        p.mode = "idle"
+        w.player["resting"] = {"id": None, "until": None}
+        return {"ok": True, "message": "扎营等待：时间加速流逝"}
     if action in ("training", "party"):
         # the party screen (P, Warband's 部队): your men, their upgrades, prisoners; time stops meanwhile
         if p is None or captive(w) or (pend and pend["type"] != "settlement"):
@@ -874,6 +1005,24 @@ def act(w: World, action: str, data: dict) -> dict:
     if kind == "settlement" and action == "walk":
         w.player["pending"] = {"type": "walk", "id": pend["id"]}
         return {"ok": True}
+    if kind == "settlement" and action == "boat":
+        from . import boats as BT
+        if not BT.is_port(w, pend["id"]) or w.player.get("following"):
+            return {"ok": False, "message": "这里雇不到船" if not w.player.get("following") else "随军途中，不能自行雇船"}
+        w.player["pending"] = {"type": "boat", "id": pend["id"], "back": pend}
+        return {"ok": True}
+    if kind == "boat":
+        from . import boats as BT
+        if action == "back":
+            w.player["pending"] = pend.get("back")
+            return {"ok": True}
+        if action == "sail":
+            r = BT.embark(w, p, pend["id"], str(data.get("choice", "")))
+            if r.get("ok"):
+                w.player["pending"] = None
+                w.player.pop("resting", None)
+            return r
+        return {"ok": False, "message": "无效的选择"}
     if kind == "create":
         if action == "origin":
             w.player["pending"] = {"type": "create", "step": "background", "origin": data["choice"]}
@@ -962,7 +1111,8 @@ def act(w: World, action: str, data: dict) -> dict:
         _next_captive(w)
         return r
     if kind == "settlement" and action == "quests":
-        w.player["pending"] = {"type": "quest", "town": pend["id"], "back": pend}
+        w.player["pending"] = {"type": "quest", "town": pend["id"], "back": pend,
+                               "source": "guild" if data.get("choice") == "guild" else "lord"}
         return {"ok": True}
     if kind == "settlement" and action == "deliver":
         from . import quests as Q
@@ -1002,12 +1152,13 @@ def act(w: World, action: str, data: dict) -> dict:
         from . import quests as Q
         back = pend.get("back")
         s = w.settlements[pend["town"]]
+        src = pend.get("source", "lord")
         if action == "accept":
-            o = next((o for o in Q.offers(w, s) if o["id"] == data.get("choice")), None)
+            o = next((o for o in Q.offers(w, s, src) if o["id"] == data.get("choice")), None)
             if o:
                 Q.accept(w, o)
         else:
-            Q.refuse(w, s)
+            Q.refuse(w, s, src)
         w.player["pending"] = back
         return {"ok": True, "message": "接下了差事" if action == "accept" else ""}
     if kind == "settlement" and action == "captive":
@@ -1045,11 +1196,14 @@ def act(w: World, action: str, data: dict) -> dict:
 
     if kind == "settlement":
         s = w.settlements[pend["id"]]
-        if action == "rest":
+        if action in ("rest", "overnight"):
             p.inside = s.id
             p.mode = "inside"
+            p.target = None
             w.player["pending"] = None
-            return {"ok": True}
+            until = _next_morning(w) if action == "overnight" else None
+            w.player["resting"] = {"id": s.id, "until": until}
+            return {"ok": True, "message": f"住下了，第{until // 24}天{until % 24}时动身" if until else "歇息中：时间加速流逝"}
         if action == "recruit":
             room = limit(w) - T.total(p.troops)
             keep, n = [], 0
@@ -1322,6 +1476,8 @@ def defeated(w: World, p: Party, winners: list[Party], surrendered: bool = False
     p.target = None
     p.mode = "idle"
     p.inside = "__captive"
+    w.player["captor"] = winners[0].id           # Warband: you are dragged along with them…
+    w.player.pop("held_in", None)                # …until they put you in a town's prison
     p.memo.pop("siege", None)
     p.memo.pop("raid", None)
     w.player["captive_until"] = w.hour + 24 * B.player.captive_days
@@ -1335,9 +1491,100 @@ def defeated(w: World, p: Party, winners: list[Party], surrendered: bool = False
     w.log("player_defeated", f"你{verb}，失去了{lost}名士兵和{gold}金，沦为俘虏……", player=True, pos=list(winners[0].pos))
 
 
+def _carried(w: World, p: Party) -> None:
+    """A prisoner goes where his captors go; in a town or castle he ends up in its prison. If the column
+    escorting him is broken up, he slips away in the confusion."""
+    if w.player.get("held_in") in w.settlements:
+        p.pos = list(w.settlements[w.player["held_in"]].pos)
+        return
+    c = w.parties.get(w.player.get("captor") or "")
+    if c is None or not c.alive:
+        w.player["captive_until"] = w.hour            # free at once (_escape runs right after)
+        w.player["escape_how"] = "押解你的队伍被打散了，你趁乱逃了出来"
+        return
+    if c.inside in w.settlements:
+        s = w.settlements[c.inside]
+        w.player["held_in"] = s.id
+        p.pos = list(s.pos)
+        w.log("player", f"你被押进{s.name}，关在牢里", player=True, settlement=s.id)
+        return
+    p.pos = list(c.pos)
+
+
+def _night(w: World) -> bool:
+    h = w.hour % 24
+    return not (B.vision.night_end <= h < B.vision.night_start)
+
+
+def _next_morning(w: World) -> int:
+    """The first hour at or after dawn (night_end) that is still ahead."""
+    day = w.day + (1 if w.hour % 24 >= B.vision.night_end else 0)
+    return day * 24 + int(B.vision.night_end) + 1
+
+
+def _resting(w: World, p: Party) -> None:
+    """Waiting in town or in camp (Warband's "wait here for some time"): ends at the hour asked for (back to
+    the town menu), or when the player has gone elsewhere."""
+    r = w.player.get("resting")
+    if not r:
+        return
+    if r.get("id") and p.inside != r["id"]:
+        w.player.pop("resting", None)
+        return
+    if r.get("id") is None and p.target:
+        w.player.pop("resting", None)
+        return
+    if r.get("until") is not None and w.hour >= r["until"]:
+        w.player.pop("resting", None)
+        if r.get("id") in w.settlements:
+            w.player["pending"] = {"type": "settlement", "id": r["id"]}
+        w.log("player", "天亮了，该动身了" if _night_was(r) else "歇够了", player=True)
+
+
+def _night_was(r: dict) -> bool:
+    return r.get("until") is not None and r["until"] % 24 <= int(B.vision.night_end) + 1
+
+
+def _reachable_near(w: World, p: Party, x: float, y: float):
+    """A click on a spot walled off from where you are (a pocket between a river and a ridge…): the
+    nearest spot you can actually get to, or (None, None) if there is nothing close."""
+    from .terrain import NW, NH
+    tr = w.terrain
+    home = tr.region[tr.ncell(p.pos[0], p.pos[1])]
+    c = tr.ncell(x, y)
+    if not home or tr.region[c] == home:
+        return x, y
+    cx, cy = c % NW, c // NW
+    best = None
+    for r in range(1, 9):
+        for dy in range(-r, r + 1):
+            for dx in range(-r, r + 1):
+                if max(abs(dx), abs(dy)) != r:
+                    continue
+                nx, ny = cx + dx, cy + dy
+                if 0 <= nx < NW and 0 <= ny < NH and tr.region[ny * NW + nx] == home:
+                    q = tr.ncenter(ny * NW + nx)
+                    d = (q[0] - x) ** 2 + (q[1] - y) ** 2
+                    if best is None or d < best[0]:
+                        best = (d, q)
+        if best:
+            return best[1]
+    return None, None
+
+
+def _captor_name(w: World) -> str:
+    c = w.parties.get(w.player.get("captor") or "")
+    if c is None:
+        return ""
+    return w.heroes[c.hero].name if c.hero and c.hero in w.heroes else c.name
+
+
 def _escape(w: World) -> None:
     p = party(w)
     w.player["captive_until"] = 0
+    how = w.player.pop("escape_how", "")
+    w.player.pop("captor", None)
+    w.player.pop("held_in", None)
     me = side(w)
     town = nearest_settlement(w, p.pos, lambda s: s.kind == "town" and not w.at_war(me, s.faction))
     town = town or nearest_settlement(w, p.pos, lambda s: s.kind == "town")
@@ -1346,8 +1593,10 @@ def _escape(w: World) -> None:
     n = int(B.player.escape_followers)
     if n and T.healthy(p.troops) < n:
         T.add(p.troops, f"{town.culture}_t1", n - T.healthy(p.troops))
-    w.log("player", f"你趁看守不备逃了出来，来到{town.name}，几个同乡也跟着你跑了出来", player=True, pos=list(town.pos))
-    _notice(w, "重获自由", f"几天的囚禁之后，你终于逃了出来，现在身在{town.name}附近。去招募些人手，重整旗鼓吧。")
+    w.log("player", f"{how or '你趁看守不备逃了出来'}，来到{town.name}，几个同乡也跟着你跑了出来", player=True,
+          pos=list(town.pos))
+    _notice(w, "重获自由", f"{how + '。' if how else '几天的囚禁之后，你终于逃了出来。'}现在身在{town.name}附近。"
+                          "去招募些人手，重整旗鼓吧。")
 
 
 # ------------------------------------------------------------------ daily
@@ -1705,7 +1954,7 @@ def advice(w: World) -> list[str]:
     elif n < limit(w) * 0.6 and p.gold > 300:
         out.append(f"部队还能扩充（{T.total(p.troops)}/{limit(w)}）：进城、进村招募，按 P 打开部队窗口给士兵晋升。")
     if wounded > n * 0.4 and wounded >= 8:
-        out.append("伤员很多：进城休整（按住空格等待）恢复得最快，在野外恢复得慢。")
+        out.append("伤员很多：进城选「在城中歇息」，时间加速，伤员恢复得最快；在野外恢复得慢。")
     if wage > 0 and p.gold < wage * 4:
         out.append(f"军饷快发不出来了（每天约{wage:.0f}金）：剿匪、跑商，或找君主签义从契约领日薪。")
     for h in captives(w)[:1]:
@@ -1739,7 +1988,7 @@ def advice(w: World) -> list[str]:
     if not p.cargo and p.gold > 900 and len(out) < 3:
         out.append("手头宽裕：可以跑商——在一座城低价买进，运到价高的城卖出（看市集里的价格）。")
     if not out:
-        out.append("按住空格可以原地等待；点击地图上的城池、部队前往。按 N 看天下形势，K 看朝议。")
+        out.append("按住空格或按 T 扎营可以原地等待；点击地图上的城池、部队前往。按 N 看天下形势，K 看朝议。")
     return out[:3]
 
 
@@ -1761,10 +2010,17 @@ def view(w: World) -> dict:
         "background_name": BACKGROUNDS.get(w.player.get("background") or "", {}).get("name", ""),
         "pedigree": w.player.get("pedigree"), "creating": (w.player.get("pending") or {}).get("type") == "create",
         "captive": captive(w), "captive_until": w.player.get("captive_until", 0),
+        "resting": ({"place": w.settlements[w.player["resting"]["id"]].name if w.player["resting"].get("id") in w.settlements
+                     else "", "until": w.player["resting"].get("until")} if w.player.get("resting") else None),
+        "captor": w.player.get("captor") if captive(w) else None,
+        "captor_name": _captor_name(w) if captive(w) else "",
+        "held_in": w.player.get("held_in") if captive(w) else None,
         "known_hideouts": list(w.player.get("known_hideouts", [])), "dread": w.player.get("dread", 0),
         "captives": [{"id": h.id, "name": h.name, "kingdom": h.kingdom} for h in captives(w)],
         "vision": vision(w), "night": not (B.vision.night_end <= w.hour % 24 < B.vision.night_start),
-        "menu": menu(w), "moving": bool(p.target) and not p.inside, "advice": advice(w),
+        "menu": menu(w), "moving": (bool(p.target) and not p.inside) or bool(p.memo.get("boat")), "advice": advice(w),
+        "boat": ({"to": p.memo["boat"]["to"], "to_name": p.memo["boat"]["to_name"],
+                  "route": __import__("warlords.boats", fromlist=["remaining"]).remaining(p)} if p.memo.get("boat") else None),
         "quests": [__import__("warlords.quests", fromlist=["describe"]).describe(w, q) for q in w.player.get("quests", [])],
         "quest_list": [__import__("warlords.quests", fromlist=["detail"]).detail(w, q) for q in w.player.get("quests", [])],
         "quest_log": list(w.player.get("quest_log", [])),

@@ -107,8 +107,10 @@ func build(a) -> void:
 	var body_t: int = int(a.look.get("body", tier))
 	var head_t: int = int(a.look.get("head", tier))
 	var cult: String = str(a.troop.get("culture", ""))
+	var rank := str(a.look.get("rank", ""))
+	var court: bool = bool(a.look.get("court", false))
 	var skin_m := AgentSkin.material({"coat": tunic.to_html(false), "culture": cult, "body": body_t, "head": head_t,
-		"var": int(a.rng_seed) % 4})
+		"var": int(a.rng_seed) % 4, "rank": rank, "court": court})
 	# legs: thigh + shin (+ foot)
 	for side in [-1, 1]:
 		var thigh := _sbone(rider, "thigh", THIGH, 0.16, skin_m)
@@ -129,6 +131,7 @@ func build(a) -> void:
 	var head := _sbox(spine, "head", Vector3(0.3, 0.3, 0.3), Vector3(0, 0.73, 0), skin_m)
 	_sbox(spine, "helm", Vector3(0.34, 0.34, 0.34), Vector3(0, 0.75, 0), skin_m)        # helmet / headgear layer
 	_flash_on.append(head)
+	_rank_dress(rank, court, cult, tunic)
 	# arms: upper + forearm (the hand is painted on its end)
 	for arr in [arm_r, arm_l]:
 		var up := _sbone(rider, "uarm", UPPER_ARM, 0.12, skin_m)
@@ -163,6 +166,23 @@ func build(a) -> void:
 		label.modulate = Color("f2c75c")
 		label.no_depth_test = true
 		rider.add_child(label)
+
+
+## What sets a lord apart from his men: a ruler's 通天冠 at an audience; in the field a plume on the helmet
+## (red for a general, yellow for a ruler) and a cape in his colours.
+func _rank_dress(rank: String, court: bool, culture: String, coat: Color) -> void:
+	if rank == "" or rank == "civil":
+		return
+	var gold := Color("d8b45a")
+	if court and rank == "ruler":
+		if not culture in ["rou", "yan"]:
+			_box(spine, Vector3(0.22, 0.2, 0.3), Vector3(0, 1.0, 0.02), Color("16120f"))      # the crown, leaning back
+			_box(spine, Vector3(0.1, 0.12, 0.02), Vector3(0, 1.0, -0.14), gold)               # its gold plate (博山)
+		return
+	if not court:
+		_box(spine, Vector3(0.05, 0.18, 0.05), Vector3(0, 1.0, 0), Color("e0b830") if rank == "ruler" else Color("b02a20"))
+	var cape := _box(spine, Vector3(0.46, 0.66, 0.035), Vector3(0, 0.2, 0.17), coat.darkened(0.3))
+	cape.rotation.x = 0.12                                                                   # it hangs off the shoulders
 
 
 ## A riderless horse (Battle.loose_horses): just the horse, posed with pose_horse().

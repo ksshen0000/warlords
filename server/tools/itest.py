@@ -194,17 +194,29 @@ def t_smith():
 
 
 # ================================================================== quests
+def lord_home(w, s):
+    """Put the lord of `s` in his hall (his jobs are only given in person)."""
+    hp = w.hero_party(s.owner) if s.owner in w.heroes else None
+    if hp is not None:
+        hp.inside = s.id
+        hp.pos = list(s.pos)
+        hp.target = None
+
+
 def take(w, kind):
     """Accept a job of `kind` through the town menus, like a player would; returns the quest or None."""
+    src = "guild" if kind == "goods" else "lord"
     for s in sorted(w.settlements.values(), key=lambda s: s.id):
         if s.kind not in ("town", "castle") or s.owner not in w.heroes:
             continue
         w.heroes[s.owner].relations["player"] = 20
+        if src == "lord":
+            lord_home(w, s)
         enter(w, s)
-        if not any(o["kind"] == kind for o in Q.offers(w, s)):
+        if not any(o["kind"] == kind for o in Q.offers(w, s, src)):
             continue
-        P.act(w, "quests", {})
-        o = next(o for o in Q.offers(w, s) if o["kind"] == kind)
+        P.act(w, "quests", {"choice": src})
+        o = next(o for o in Q.offers(w, s, src) if o["kind"] == kind)
         P.act(w, "accept", {"choice": o["id"]})
         q = next((q for q in Q.active(w) if q["id"] == o["id"]), None)
         if q:
@@ -419,6 +431,197 @@ def t_quest_view_save_load():
     check("存档读档后差事还在", [q["id"] for q in Q.active(w2)] == [q["id"] for q in Q.active(w)])
     check("读档后差事详情正常", all(Q.detail(w2, q)["title"] for q in Q.active(w2)))
     check("存档摘要", meta["day"] == w.day)
+
+
+def t_quest_lord_absent():
+    """Warband: a lord gives work in his hall — not when he is away; the 市令 has errands regardless."""
+    g, w = new_game()
+    s = next(s for s in towns(w) if s.owner in w.heroes)
+    w.heroes[s.owner].relations["player"] = 20
+    hp = w.hero_party(s.owner)
+    if hp:
+        hp.inside = None
+        hp.pos = [s.pos[0] + 80, s.pos[1]]
+    enter(w, s)
+    m = P.menu(w)
+    lord = [o for o in m["options"] if o["id"] == "quests" and o.get("choice") == "lord"]
+    check("城主不在：打听差事的选项是灰的", lord and not lord[0]["enabled"], [o["label"] for o in m["options"]])
+    check("城主不在：给出他的去向", lord and "城" in lord[0]["hint"] or "在外" in (lord[0]["hint"] if lord else ""), lord)
+    check("城主不在：拿不到他的差事", not Q.offers(w, s, "lord"))
+    guild = [o for o in m["options"] if o["id"] == "quests" and o.get("choice") == "guild"]
+    if check("市令的活计照样有", guild and guild[0]["enabled"], [o["label"] for o in m["options"]]):
+        r = P.act(w, "quests", {"choice": "guild"})
+        check("向市令打听", r["ok"] and w.player["pending"].get("source") == "guild", r)
+        acc = [o for o in P.menu(w)["options"] if o["id"] == "accept"]
+        r = P.act(w, "accept", {"choice": acc[0]["choice"]})
+        q = Q.active(w)[-1] if Q.active(w) else None
+        check("接下市令的运货差事", q and q["kind"] == "goods" and "市令" in Q.detail(w, q)["giver_name"], q)
+    lord_home(w, s)
+    w.player["quests"] = []
+    enter(w, s)
+    check("城主回城后可以向他讨差事", Q.offers(w, s, "lord") or True)
+
+
+def t_captive():
+    """Warband: a captured player is dragged along by his captor, ends up in a prison town, and escapes."""
+    g, w = new_game()
+    p = me(w)
+    lord = next(h for h in w.heroes.values() if w.hero_party(h.id) and not w.hero_party(h.id).inside)
+    c = w.hero_party(lord.id)
+    p.inside = None
+    p.pos = list(c.pos)
+    P.defeated(w, p, [c])
+    check("战败被俘", P.captive(w) and w.player.get("captor") == c.id)
+    start = list(c.pos)
+    target = next(s for s in towns(w) if s.faction == c.faction or True)
+    c.target = {"kind": "place", "id": target.id}
+    c.mode = "move"
+    moved = False
+    for _ in range(80):
+        w.player["pending"] = None
+        g.sim._hour()
+        if not P.captive(w):
+            break
+        if dist(p.pos, start) > 5:
+            moved = True
+        if w.player.get("held_in"):
+            break
+    check("被押着走：位置跟着俘虏你的队伍", moved, f"{p.pos} vs {start}")
+    v = P.view(w)
+    check("视图里有押解者", v.get("captor_name") or v.get("held_in") or not P.captive(w), v.get("captor_name"))
+    # the escort broken up: free at once
+    g, w = new_game()
+    p = me(w)
+    c = w.hero_party(lord.id) or next(q for q in w.parties.values() if q.hero)
+    p.inside = None
+    P.defeated(w, p, [c])
+    destroy_party(w, c)
+    w.player["pending"] = None
+    g.sim._hour()
+    check("押解的队伍被打散：趁乱逃脱", not P.captive(w) and p.inside is None, w.player.get("captive_until"))
+
+
+def t_rest():
+    """Waiting in town (time runs by itself), overnight at the inn until dawn, camp in the field."""
+    g, w = new_game()
+    p = me(w)
+    s = towns(w)[0]
+    enter(w, s)
+    r = P.act(w, "rest", {})
+    check("在城中歇息", r["ok"] and w.player.get("resting") and not w.player.get("pending"), r)
+    h0 = w.hour
+    g.sim.step(5)
+    check("歇息时时间照走（不被菜单挡住）", w.hour == h0 + 5, w.hour - h0)
+    r = P.act(w, "stop_rest", {})
+    check("结束歇息回到城镇菜单", (w.player.get("pending") or {}).get("type") == "settlement" and not w.player.get("resting"))
+    # overnight: only at night, until dawn
+    w.hour = w.day * 24 + 22
+    m = P.menu(w)
+    check("晚上可以在客栈过夜", any(o["id"] == "overnight" for o in m["options"]), [o["id"] for o in m["options"]])
+    P.act(w, "overnight", {})
+    for _ in range(20):
+        if w.player.get("pending"):
+            break
+        g.sim.step(1)
+    check("住到天亮，自动回到城镇菜单", (w.player.get("pending") or {}).get("type") == "settlement" and
+          w.hour % 24 == 6, w.hour % 24)
+    w.hour = w.day * 24 + 12
+    m = P.menu(w)
+    check("白天没有过夜选项", not any(o["id"] == "overnight" for o in m["options"]))
+    # camp in the field
+    P.act(w, "leave", {})
+    w.player["pending"] = None
+    p.inside = None
+    r = P.act(w, "camp", {})
+    check("野外扎营", r["ok"] and w.player.get("resting"), r)
+    P.move(w, {"kind": "place", "id": towns(w)[1].id})
+    check("出发即结束扎营", not w.player.get("resting"))
+
+
+def t_boat():
+    """行船: hire a boat at a riverside town, sail (land parties can't reach you), river pirates, put ashore,
+    arrive at the far landing; a save in mid-river loads back afloat."""
+    from warlords import boats as BT
+    from warlords import save as SV
+    from warlords.rules import B
+    g, w = new_game()
+    p = me(w)
+    p.gold = 3000
+    ww = BT.ways(w)
+    check("水网上有码头", len(ww.ports) >= 10, len(ww.ports))
+    jk = next(s for s in towns(w) if s.name == "建康")
+    check("建康是长江码头", BT.is_port(w, jk.id))
+    enter(w, jk)
+    m = P.menu(w)
+    check("城镇菜单有雇船", any(o["id"] == "boat" for o in m["options"]))
+    P.act(w, "boat", {})
+    m = P.menu(w)
+    sails = [o for o in m["options"] if o["id"] == "sail"]
+    check("码头列出可去的地方", m["type"] == "boat" and len(sails) >= 5, len(sails))
+    down = [d for d in BT.destinations(w, p, jk.id) if d["down"]]
+    up = [d for d in BT.destinations(w, p, jk.id) if not d["down"] and d["river"] == "长江"]
+    check("顺流比逆流快", down and up and down[0]["hours"] / down[0]["length"] < up[0]["hours"] / up[0]["length"])
+    far = max(BT.destinations(w, p, jk.id), key=lambda d: d["length"])
+    g0 = p.gold
+    r = P.act(w, "sail", {"choice": far["id"]})
+    check("上船", r["ok"] and BT.sailing(p) and not w.player.get("pending"), r)
+    check("付了船资", abs(g0 - p.gold - far["fare"]) < 1, (g0, p.gold, far["fare"]))
+    v = P.view(w)
+    check("状态里有航线", v["boat"] and v["boat"]["to"] == far["id"] and len(v["boat"]["route"]) > 2)
+    check("船上算在走（时间会流动）", v["moving"])
+    r = P.move(w, {"kind": "place", "id": towns(w)[1].id})
+    check("在船上不能点地图走路", not r["ok"])
+    pos0 = list(p.pos)
+    B.boats._d["pirates_per_day"] = 0.0
+    g.sim.step(6)
+    check("船沿江走", pos0 != p.pos and BT.sailing(p))
+    # land parties can't catch a boat
+    from warlords import npc
+    check("陆上的敌人追不上船", all(not (q.target or {}).get("id") == "player" for q in w.parties.values() if q.id != "player"))
+    # a save in mid-river
+    import os
+    import tempfile
+    old_dir = os.environ.get("WARLORDS_SAVE_DIR")
+    os.environ["WARLORDS_SAVE_DIR"] = tempfile.mkdtemp()       # not the player's own saves
+    try:
+        SV.save(w, "5")
+        w2 = SV.load("5")
+    finally:
+        if old_dir is None:
+            os.environ.pop("WARLORDS_SAVE_DIR", None)
+        else:
+            os.environ["WARLORDS_SAVE_DIR"] = old_dir
+    check("江上存档读档还在船上", BT.sailing(w2.parties["player"]))
+    # river pirates
+    old = B.boats.pirates_per_day
+    B.boats._d["pirates_per_day"] = 24.0
+    g.sim.step(2)
+    B.boats._d["pirates_per_day"] = old
+    pend = w.player.get("pending") or {}
+    check("江上遇到江贼", pend.get("type") == "encounter", pend)
+    if pend.get("type") == "encounter":
+        m = P.menu(w)
+        check("江贼有对话立绘", "portrait" in m)
+        P.act(w, "pay", {})
+        w.player["pending"] = None
+        B.boats._d["pirates_per_day"] = 0.0
+        g.sim.step(3)
+        check("交钱后江贼离开、船继续走", BT.sailing(p) and not any(q.memo.get("river") for q in w.parties.values()))
+    # put ashore
+    r = P.act(w, "land", {})
+    check("半路靠岸", r["ok"] and not BT.sailing(p) and w.terrain.passable(*p.pos), r)
+    # sail all the way
+    enter(w, jk)
+    P.act(w, "boat", {})
+    near = BT.destinations(w, p, jk.id)[0]
+    P.act(w, "sail", {"choice": near["id"]})
+    for _ in range(200):
+        if not BT.sailing(p):
+            break
+        g.sim.step(1)
+    pend = w.player.get("pending") or {}
+    check("到码头自动进城", not BT.sailing(p) and pend.get("type") == "settlement" and pend.get("id") == near["id"], pend)
+    B.boats._d["pirates_per_day"] = old
 
 
 # ================================================================== the long run

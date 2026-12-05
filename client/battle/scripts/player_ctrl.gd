@@ -24,6 +24,22 @@ var _lmb := false
 var _rmb := false
 var _spectate: Agent = null
 var _down_handled := false
+var _moves: Array = []            # [msec, relative] of the last mouse motions: the flick before a click
+const FLICK_MS := 150             # how far back the flick that picks the swing is looked for
+const VERTICAL_WEIGHT := 1.7      # looking about is mostly sideways: an up / down flick counts for more
+
+
+## The mouse flick just before the click (Warband): the sum of the last FLICK_MS of motion.
+func _flick() -> Vector2:
+	var now := Time.get_ticks_msec()
+	var v := Vector2.ZERO
+	var keep: Array = []
+	for m in _moves:
+		if now - int(m[0]) <= FLICK_MS:
+			v += m[1]
+			keep.append(m)
+	_moves = keep
+	return Vector2(v.x, v.y * VERTICAL_WEIGHT)
 
 
 func setup(b: Battle) -> void:
@@ -61,6 +77,7 @@ func _unhandled_input(e: InputEvent) -> void:
 		yaw -= r.x * sens
 		pitch = clampf(pitch - r.y * sens, -1.2, 0.9)
 		mdir += r
+		_moves.append([Time.get_ticks_msec(), r])
 	if e is InputEventMouseButton:
 		var mb := e as InputEventMouseButton
 		if Input.mouse_mode != Input.MOUSE_MODE_CAPTURED:
@@ -135,6 +152,15 @@ func _unhandled_input(e: InputEvent) -> void:
 			KEY_E:
 				if _has_control():
 					battle.player.start_kick()
+			KEY_X:
+				# Warband: couch the lance (at a gallop it comes down level; slow down or turn hard and it lifts)
+				if _has_control():
+					var p := battle.player
+					if p.mounted and str(p.weapon().get("kind", "")) == "lance":
+						p.couch_req = not p.couch_req
+						battle.message("端平骑枪，策马冲刺！（马速够快时放平）" if p.couch_req else "收起骑枪", Color("f2c75c"))
+					else:
+						battle.message("骑在马上、手持骑枪才能端枪冲锋", Color("e0b070"))
 			KEY_F:
 				if _has_control() and battle.has_method("interact"):
 					battle.interact(battle.player)       # dismount / mount a riderless horse / pick a weapon up
@@ -224,11 +250,23 @@ func _hold_at_aim() -> void:
 func _attack_dir() -> int:
 	if battle.diff.get("auto_attack", false) and battle.player:
 		return _auto_attack_dir(battle.player)
-	if mdir.length() < 3.0:
+	var f := _flick()
+	if f.length() < 2.5:
 		return last_dir
-	if absf(mdir.x) > absf(mdir.y):
-		return Agent.Dir.RIGHT if mdir.x > 0 else Agent.Dir.LEFT
-	return Agent.Dir.UP if mdir.y < 0 else Agent.Dir.DOWN
+	var p := battle.player
+	var dir: int
+	if absf(f.x) > absf(f.y):
+		dir = Agent.Dir.RIGHT if f.x > 0 else Agent.Dir.LEFT
+	else:
+		dir = Agent.Dir.UP if f.y < 0 else Agent.Dir.DOWN
+	# a flick the weapon can't do (down with an axe = no thrust): the nearest it can
+	if p and not dir in p.allowed_dirs():
+		if dir == Agent.Dir.DOWN:
+			dir = Agent.Dir.UP if absf(f.x) < absf(f.y) * 0.5 or not (Agent.Dir.RIGHT in p.allowed_dirs()) \
+				else (Agent.Dir.RIGHT if f.x > 0 else Agent.Dir.LEFT)
+		else:
+			dir = p.allowed_dirs()[0]
+	return dir
 
 
 ## Difficulty "automatic attack direction": strike where the enemy in front isn't guarding.
@@ -263,11 +301,14 @@ func _block_dir(p: Agent) -> int:
 				best = e
 		if best:
 			return best.attack_dir
-	if mdir.length() < 3.0:
-		return Agent.Dir.UP
-	if absf(mdir.x) > absf(mdir.y):
-		return Agent.Dir.RIGHT if mdir.x < 0 else Agent.Dir.LEFT
-	return Agent.Dir.UP if mdir.y < 0 else Agent.Dir.DOWN
+	var f := _flick()
+	if f.length() < 2.5:
+		f = Vector2(mdir.x, mdir.y * VERTICAL_WEIGHT)
+		if f.length() < 3.0:
+			return Agent.Dir.UP
+	if absf(f.x) > absf(f.y):
+		return Agent.Dir.RIGHT if f.x < 0 else Agent.Dir.LEFT
+	return Agent.Dir.UP if f.y < 0 else Agent.Dir.DOWN
 
 
 func current_dir() -> int:
@@ -318,6 +359,9 @@ func drive(p: Agent, dt: float) -> void:
 		p.steer_direct = false
 		p.intent_move = mv.normalized() if mv.length() > 0 else Vector3.ZERO
 		p.intent_yaw = yaw
+	p.couch_pitch = clampf((pitch + 0.18) * 0.7, -0.35, 0.22)     # the couched lance points where you look
+	# 顶枪: hold B on foot with a spear / 戟 — plant it against the horsemen (you stand still meanwhile)
+	p.braced = Input.is_key_pressed(KEY_B) and not battle.peaceful and p.can_brace()
 	if p.state == Agent.AIM or (p.using_ranged and _lmb):
 		p.aim_point = _aim_point()
 	if _rmb and p.state == Agent.BLOCK and mdir.length() > 6.0:

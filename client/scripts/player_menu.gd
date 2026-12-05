@@ -22,6 +22,8 @@ var gear_screen: Control
 const GearScreenScript := preload("res://scripts/gear_screen.gd")
 const PartyScreenScript := preload("res://scripts/party_screen.gd")
 var party_screen: Control
+const DialogScreenScript := preload("res://scripts/dialog_screen.gd")
+var dialog_screen: Control
 var chat_box: VBoxContainer
 var chat_log: RichTextLabel
 var chat_input: LineEdit
@@ -136,6 +138,8 @@ func close() -> void:
 		gear_screen.visible = false
 	if party_screen:
 		party_screen.visible = false
+	if dialog_screen:
+		dialog_screen.visible = false
 	_sig = ""
 	menu = {}
 	trading = false
@@ -245,7 +249,9 @@ func _build_trade() -> void:
 ## this panel steps aside meanwhile. The screen's drags come back out through the usual action signal.
 func _build_gear() -> void:
 	var party_on: bool = str(menu.get("type", "")) == "party"
-	var on: bool = menu.has("gear") or party_on
+	# a conversation, or a page of story (an event): Warband's talk screen
+	var dialog_on: bool = menu.has("portrait") or str(menu.get("type", "")) == "event"
+	var on: bool = menu.has("gear") or party_on or dialog_on
 	content.visible = not on
 	self_modulate.a = 0.0 if on else 1.0
 	mouse_filter = Control.MOUSE_FILTER_IGNORE if on else Control.MOUSE_FILTER_STOP
@@ -261,15 +267,23 @@ func _build_gear() -> void:
 			party_screen = PartyScreenScript.new()
 			gear_layer.add_child(party_screen)
 			party_screen.request.connect(func(a, d): action.emit(a, d))
+			dialog_screen = DialogScreenScript.new()
+			gear_layer.add_child(dialog_screen)
+			dialog_screen.request.connect(func(a, d): action.emit(a, d))
+			dialog_screen.say.connect(func(h, t): say.emit(h, t))
+		gear_screen.visible = false
+		party_screen.visible = false
+		dialog_screen.visible = false
 		if party_on:
-			gear_screen.visible = false
 			party_screen.show_menu(menu)
+		elif dialog_on:
+			dialog_screen.show_menu(menu)
 		else:
-			party_screen.visible = false
 			gear_screen.show_menu(menu)
 	elif gear_screen:
 		gear_screen.visible = false
 		party_screen.visible = false
+		dialog_screen.visible = false
 
 
 func _exit_tree() -> void:
@@ -413,6 +427,8 @@ func _build_chat() -> void:
 func set_waiting(on: bool) -> void:
 	waiting_label.visible = on
 	chat_input.editable = not on
+	if dialog_screen:
+		dialog_screen.set_waiting(on)
 
 
 func _send_chat() -> void:
