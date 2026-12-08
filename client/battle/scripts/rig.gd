@@ -336,6 +336,8 @@ func show_pose(a, ps: Dictionary, walk_phase: float, speed: float, dt: float) ->
 			and hand_r.distance_to(sh_l) < UPPER_ARM + FOREARM + 0.25:
 		hand_l = hand_r + wdir * grip2            # both hands on the haft
 	_chain(arm_l, sh_l, hand_l, UPPER_ARM, FOREARM, Vector3(-0.6, -0.7, 0.4))
+	if shield_node and shield_on_arm and a.state not in [Agent.DOWN, Agent.DEAD]:
+		_face_shield(a, larm)
 	_look(weapon, hand_r, hand_r + wdir)
 	var holding_ranged: bool = shooting_now or (a.using_ranged and a.state not in [Agent.DOWN, Agent.DEAD])
 	weapon.visible = not holding_ranged
@@ -348,6 +350,20 @@ func show_pose(a, ps: Dictionary, walk_phase: float, speed: float, dt: float) ->
 	_legs(a, ps, walk_phase, speed, bob)
 	if horse:
 		_horse_gait(walk_phase, speed)
+
+
+## A shield is held upright, its face pushed out the way the forearm points (only the forearm's heading
+## counts, not its rise: Warband's guard holds the board up square to the enemy, never tipped to the sky).
+## On guard it faces straight ahead; carried, it turns a little out to the left side.
+func _face_shield(a, larm: Vector3) -> void:
+	var f := Vector3(larm.x, 0.0, larm.z)
+	if f.length_squared() < 0.01:
+		f = Vector3(0, 0, -1)
+	f = f.normalized()
+	if a.state == Agent.BLOCK:
+		f = f.lerp(Vector3(0, 0, -1), 0.85).normalized()      # square to the front
+	var b := global_transform.basis.orthonormalized() * Basis.looking_at(f, Vector3.UP)
+	shield_node.global_transform = Transform3D(b, shield_node.global_position)
 
 
 ## The shield splintered (Agent.damage_shield): gone from the arm and the back.

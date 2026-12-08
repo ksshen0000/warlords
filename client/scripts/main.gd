@@ -992,6 +992,9 @@ func _start_battle(m: Dictionary) -> void:
 	_battle.preset_setup = m.get("setup", {}).duplicate()
 	if not _battle.preset_setup.has("battle_size"):
 		_battle.preset_setup["battle_size"] = settings.battle_size
+	elif _battle.preset_setup.has("river"):
+		# a fight on the decks: no more than the boats hold, nor more than you set
+		_battle.preset_setup["battle_size"] = mini(int(_battle.preset_setup.battle_size), settings.battle_size)
 	_battle.preset_setup["difficulty"] = settings.difficulty()
 	_battle.embedded = true
 	if OS.get_cmdline_user_args().has("--battle-auto"):

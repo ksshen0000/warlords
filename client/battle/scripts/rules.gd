@@ -71,6 +71,11 @@ func load_all(dir: String = "") -> bool:
 		_troop("%s_arc4" % c, arc[2], c, 4, "arc")
 		_troop("%s_cav3" % c, cav[0], c, 3, "cav")
 		_troop("%s_cav4" % c, cav[1], c, 4, "cav")
+		for sl in ["t1", "inf2", "inf3", "inf4", "arc2", "arc3", "arc4", "cav3", "cav4"]:
+			troops["%s_%s" % [c, sl]]["slot"] = sl          # the battle kit goes by the place in the tree
+		var ov: Dictionary = v.get("cls", {})                  # e.g. the steppe's horse archers count as cavalry
+		for sl in ov:
+			troops["%s_%s" % [c, sl]]["cls"] = str(ov[sl])
 	for tid in units.get("troops", {}):
 		var t: Dictionary = units.troops[tid]
 		_troop(tid, t.name, t.culture, int(t.tier), t.cls)
@@ -129,7 +134,11 @@ func loadout(tid: String, override: Dictionary = {}) -> Dictionary:
 		spec = lo.troops[tid]
 	else:
 		var t: Dictionary = troops.get(tid, {"culture": "", "tier": 1, "cls": "inf"})
-		var key := "%s%d" % [t.cls, int(t.tier)]
+		# a culture's kit is keyed by the place in its tree (inf2, arc3, cav4; the recruit is inf1),
+		# so a steppe horse archer (place arc3, class cav) gets his horse bow, not a lancer's kit
+		var sl := str(t.get("slot", ""))
+		var key := ("inf1" if sl == "t1" else sl) if sl != "" else "%s%d" % [t.cls, int(t.tier)]
+		var kcls := key.left(3)
 		var cult: Dictionary = lo.get(t.culture, {})
 		if cult.has(key):
 			spec = cult[key]
@@ -137,7 +146,7 @@ func loadout(tid: String, override: Dictionary = {}) -> Dictionary:
 			var dflt: Dictionary = lo.get("default", {})
 			# nearest defined tier of that class
 			for dt in [0, -1, 1, -2, 2, -3, 3]:
-				var k2 := "%s%d" % [t.cls, int(t.tier) + dt]
+				var k2 := "%s%d" % [kcls, int(t.tier) + dt]
 				if cult.has(k2):
 					spec = cult[k2]
 					break

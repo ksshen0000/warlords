@@ -30,7 +30,7 @@ static func _think(a: Agent, b: Battle) -> void:
 	var anchor: Vector3 = a.global_position
 	if t in ["hold", "stand", "follow"]:
 		anchor = b.slot_of(a)
-		engage = 7.0 if a.division == "inf" else (30.0 if a.division == "cav" else (0.0 if a.ammo > 0 and not hold_fire else 5.0))
+		engage = 7.0 if a.division == "inf" else (30.0 if a.division == "cav" else (0.0 if a.can_use_ranged() and not hold_fire else 7.0))
 	elif t == "retreat":
 		a.ai["target"] = null
 		return
@@ -81,10 +81,33 @@ static func _think(a: Agent, b: Battle) -> void:
 			close = 6.0
 		if a.is_thrower():
 			close = 6.0
-		if ranged_ok and d > close and d <= a.ranged_reach(INF):
+		# Warband: on the charge, once the fighting reaches them (the nearest foe is locked in melee with
+		# our own men, close by) the archers sling their bows, draw their swords and wade in, rather than
+		# stand at the back trading arrows with the far-off enemy bowmen; they take the bow up again when
+		# the press clears. On hold / follow they keep their place and shoot.
+		var join := false
+		if t == "charge" and not a.mounted and not a.is_thrower() and best != null:
+			var jr: float = b.rules.num("ai", "archer_join_range", 40)
+			var near: Agent = null
+			var nd := jr
+			for e: Agent in b.alive_by_side[1 - a.side]:
+				if e.state == Agent.DOWN or e.routed:
+					continue
+				var de := e.position.distance_to(origin)
+				if de < nd:
+					nd = de
+					near = e
+			if near != null and b.engaged_with_ally(near, a.side):
+				join = true
+				a.ai["target"] = near
+				best = near
+				d = nd
+		if join and a.using_ranged and a.state == Agent.AIM and a.draw_progress() >= 1.0:
+			join = false                      # let the drawn arrow go first
+		if ranged_ok and d > close and d <= a.ranged_reach(INF) and not join:
 			if not a.using_ranged and a.state == Agent.IDLE:
 				a.using_ranged = true
-		elif a.using_ranged and a.state in [Agent.IDLE, Agent.RELOAD]:
+		elif a.using_ranged and (a.state in [Agent.IDLE, Agent.RELOAD] or (join and a.state == Agent.AIM)):
 			a.use_melee(0)
 			a.state = Agent.IDLE
 
@@ -195,8 +218,8 @@ static func _grab(a: Agent, b: Battle) -> bool:
 
 
 static func _steer(a: Agent, b: Battle, dest: Vector3, mag: float) -> void:
-	if b.siege_def >= 0:
-		dest = b.field.waypoint(a.global_position, dest)     # by way of the ladders and stairs
+	if b.siege_def >= 0 or b.on_river():
+		dest = b.field.waypoint(a.global_position, dest)     # by way of the ladders and stairs / across the seam
 	var d := dest - a.global_position
 	d.y = 0
 	if d.length() < 0.05:

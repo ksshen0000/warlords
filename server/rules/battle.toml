@@ -119,6 +119,13 @@ rout_chance = 0.06            # 每次检定的基础溃逃概率（随伤亡比
 tier_courage = 0.012          # 每级降低的溃逃概率
 leader_bonus = 0.5            # 统帅（玩家）还在场时，溃逃概率 ×该值
 
+[hideout]                     # 匪巢（仿战团）：贼人三五成群守在营地各处篝火边，惊动了才杀过来，打倒一拨再出来一拨
+fires = 6                     # 营地里几处篝火（最后一处是匪首大营）
+band = 4                      # 每拨几个人
+live = 9                      # 场上同时最多几个贼人（其余在帐篷里等着）
+sight = 26                    # 白天多远会被发现（米）
+sight_night = 16              # 夜里
+
 [ai]
 think = 0.2                   # 每隔多少秒重新选择目标
 block_base = 0.35             # 看到攻击时成功举挡的基础概率
@@ -128,6 +135,7 @@ reaction_per_tier = -0.03
 attack_cooldown = 0.75        # 两次攻击之间的间隔（+随机）  （最初 0.35，两次放缓）
 archer_range = 85             # 射手开火距离
 archer_min_range = 9          # 敌人近到这个距离就换近战
+archer_join_range = 40        # 冲锋时：射程内的敌人全都和我军绞在一起（没有空当可射），射手就收弓拔刀上前（战团）
 archer_charge_range = 0.6     # 弓手冲锋时走到射程的这个比例以内才停下放箭（战团：走近了再射，射得准）
 archer_slot_slack = 3.0       # 驻守 / 跟随时离自己的位置超过这么远就收弓赶路（跟随 ×1.5）
 brace_look = 16.0             # 持长枪的步兵在这个距离内看到骑兵直冲自己就顶枪
@@ -345,32 +353,74 @@ cav2 = { horse = "horse", melee = ["sword"], armor = 12 }
 cav3 = { horse = "horse", melee = ["lance", "sword"], shield = "round", armor = 22 }
 cav4 = { horse = "horse", melee = ["lance", "sword"], shield = "round", armor = 32 }
 
-[loadout.zhou]                # 江左：弩与长戟，骑兵不多
-inf3 = { melee = ["ji"], armor = 24 }
-arc2 = { ranged = "crossbow", melee = ["knife"], armor = 10 }
+# 各文化按兵种树的位置配装（inf1 = 新兵，inf2..inf4 / arc2..arc4 / cav3..cav4），各有各的打法（仿战团六国）：
+#   江左（像罗多克）：大橹长矛、长戟、弩，骑兵少而轻
+#   辽东（像斯瓦迪亚）：甲骑具装冲锋，步卒掷飞斧
+#   河北（像诺德）：刀盾、标枪、长柄大斧的重步兵，骑兵是屈赫胡骑（骑射游骑、铁骑）
+#   河西（像萨兰德）：长斧、弩、驼甲骑
+#   巴蜀：藤牌刀手掷标枪、连弩，山地驮马
+#   漠北（像库吉特）：牧民之后全是骑兵——牧骑掷枪，骑射手放箭游走，枪骑、重骑持槊冲锋
+# 马：horse_speed 速度倍率、horse_hp 马的血量、horse_armor 马铠
+[loadout.zhou]                # 江左：大橹长矛、长戟、弩；骑兵不多
+inf2 = { melee = ["spear", "sword"], shield = "large", armor = 16 }
+inf3 = { melee = ["ji", "sword"], armor = 26 }
+inf4 = { melee = ["sword", "spear"], shield = "large", armor = 40 }
+arc2 = { ranged = "bow", melee = ["knife"], armor = 8 }
 arc3 = { ranged = "crossbow", melee = ["sword"], armor = 16 }
-arc4 = { ranged = "crossbow", melee = ["sword"], shield = "large", armor = 24 }
+arc4 = { ranged = { base = "crossbow", name = "蹶张弩", damage = 52 }, melee = ["sword"], shield = "large", armor = 26 }
+cav3 = { horse = "horse", melee = ["spear", "sword"], shield = "round", armor = 16, horse_hp = 95 }
+cav4 = { horse = "horse", melee = ["lance", "sword"], shield = "round", armor = 30 }
 
 [loadout.yan]                 # 辽东：甲骑具装、掷飞斧的步卒
-inf2 = { melee = ["mace"], shield = "round", ranged = "throwing_axe", armor = 14 }
+inf2 = { melee = ["spear", "knife"], shield = "round", armor = 12 }
+inf3 = { melee = ["mace"], shield = "round", ranged = "throwing_axe", armor = 24 }
+inf4 = { melee = ["sword"], shield = "round", ranged = "throwing_axe", armor = 36 }
+arc2 = { ranged = "bow", melee = ["knife"], armor = 8 }
+arc3 = { ranged = "bow", melee = ["mace"], armor = 16 }
+arc4 = { ranged = "strongbow", melee = ["sword"], armor = 22 }
+cav3 = { horse = "horse", melee = ["lance", "sword"], shield = "round", armor = 22 }
 cav4 = { horse = "barded", melee = ["lance", "mace"], armor = 42 }
 
-[loadout.zhao]
-inf3 = { melee = ["sword"], shield = "round", armor = 24 }
+[loadout.zhao]                # 河北：刀盾、标枪、长柄大斧；屈赫胡骑
+inf2 = { melee = ["sword"], shield = "round", armor = 14 }
+inf3 = { melee = ["sword"], shield = "round", ranged = "javelin", armor = 26 }
+inf4 = { melee = ["axe", "sword"], armor = 40 }
+arc2 = { ranged = "bow", melee = ["knife"], armor = 8 }
+arc3 = { ranged = "strongbow", melee = ["sword"], armor = 14 }
+arc4 = { ranged = { base = "strongbow", name = "河北硬弓", damage = 34 }, melee = ["sword"], armor = 20 }
+cav3 = { horse = "horse", ranged = "horsebow", melee = ["sword"], armor = 14, horse_speed = 1.08 }   # 屈赫游骑：骑射
+cav4 = { horse = "horse", melee = ["lance", "mace"], shield = "round", armor = 34, horse_hp = 130, horse_armor = 12 }
 
-[loadout.liang]               # 河西：弩、长斧、驼甲
+[loadout.liang]               # 河西：长斧、弩、驼甲骑
+inf2 = { melee = ["spear", "sword"], shield = "round", armor = 14 }
+inf3 = { melee = ["axe"], armor = 24 }
+inf4 = { melee = ["sword", "spear"], shield = "large", armor = 40 }
 arc2 = { ranged = "crossbow", melee = ["knife"], armor = 10 }
-cav4 = { horse = "barded", melee = ["lance", "sword"], armor = 36 }
+arc3 = { ranged = "strongbow", melee = ["sword"], armor = 16 }
+arc4 = { ranged = { base = "strongbow", name = "白羽弓", damage = 34 }, melee = ["sword"], armor = 22 }
+cav3 = { horse = "horse", melee = ["spear", "sword"], shield = "round", ranged = "javelin", armor = 18 }
+cav4 = { horse = "barded", melee = ["lance", "sword"], armor = 36, horse_speed = 0.92, horse_hp = 170 }   # 驼甲：慢而耐打
 
-[loadout.shu]                 # 巴蜀：藤牌刀斧、连弩
+[loadout.shu]                 # 巴蜀：藤牌刀斧、连弩、山地驮马
 inf2 = { melee = ["sword"], shield = "rattan", ranged = "javelin", armor = 12 }   # 藤牌手先掷标枪再接战
-inf3 = { melee = ["axe"], shield = "rattan", armor = 20 }
-arc3 = { ranged = "crossbow", melee = ["sword"], armor = 14 }
-arc4 = { ranged = "crossbow", melee = ["sword"], armor = 20 }
+inf3 = { melee = ["axe"], armor = 20 }
+inf4 = { melee = ["ji", "sword"], armor = 36 }
+arc2 = { ranged = "bow", melee = ["knife"], armor = 6 }
+arc3 = { ranged = { base = "crossbow", name = "连弩", damage = 30, ammo = 30 }, melee = ["sword"], armor = 14 }
+arc4 = { ranged = { base = "crossbow", name = "蜀中神弩", damage = 50 }, melee = ["sword"], shield = "rattan", armor = 22 }
+cav3 = { horse = "horse", melee = ["spear", "sword"], armor = 14, horse_speed = 0.88, horse_hp = 100 }   # 驮马：慢
+cav4 = { horse = "horse", melee = ["lance", "sword"], shield = "round", armor = 28 }
 
-[loadout.rou]                 # 漠北：骑射手
-cav3 = { horse = "horse", ranged = "horsebow", melee = ["sword"], armor = 14 }
-cav4 = { horse = "horse", ranged = "horsebow", melee = ["lance", "sword"], armor = 26 }
+[loadout.rou]                 # 漠北：牧民一升级就上马；骑射一路、枪骑一路（像战团的库吉特）
+inf1 = { ranged = "bow", melee = ["knife"], armor = 4 }                    # 牧民：步行，带猎弓
+inf2 = { melee = ["spear", "knife"], shield = "round", armor = 10 }        # 部众（守营的步卒）
+inf3 = { melee = ["mace"], shield = "round", ranged = "javelin", armor = 22 }
+inf4 = { melee = ["axe", "mace"], armor = 34 }                             # 金帐卫士
+arc2 = { horse = "horse", ranged = "javelin", melee = ["sword"], shield = "round", armor = 10, horse_speed = 1.1, horse_hp = 90 }   # 牧骑：掷枪的轻骑
+arc3 = { horse = "horse", ranged = "horsebow", melee = ["sword"], armor = 16, horse_speed = 1.12, horse_hp = 95 }                   # 骑射手
+arc4 = { horse = "horse", ranged = { base = "horsebow", name = "角弓", damage = 26, ammo = 30 }, melee = ["sword"], shield = "round", armor = 26, horse_speed = 1.12, horse_hp = 110 }
+cav3 = { horse = "horse", melee = ["lance", "mace"], shield = "round", armor = 22, horse_speed = 1.08 }                              # 枪骑
+cav4 = { horse = "horse", melee = ["lance", "mace"], shield = "round", armor = 34, horse_speed = 1.05, horse_hp = 140, horse_armor = 14 }
 
 [loadout.troops]              # 按兵种 id 指定（土匪、中立）
 bandit_liukou = { melee = ["club"], armor = 4 }

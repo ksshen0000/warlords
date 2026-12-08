@@ -70,6 +70,14 @@ var _capture_path := ""
 var _capture_at := 0.0
 var _arrow_mat: StandardMaterial3D
 var siege_def := -1                    # siege assault: the side behind the wall (-1 = open field)
+var _drown_msg_t := -99.0
+var _deck_n := [0, 0]                 # on the water: how many deck spots each side has used
+# a bandit hideout (setup["hideout"]), as in Warband: the bands sit round their fires through the camp and
+# come at you a few at a time; more come out of the tents as those fall, the leader's men last.
+var camp_spots: Array = []            # [Vector3] fires, outskirts first, the leader's camp last
+var _camp_groups: Array = []          # [{spot, agents, alerted, lead}]
+var _camp_next := 0
+var _camp_seen := false
 var peaceful := false                  # walking round a town (walk.gd): no attacking, no orders
 
 
@@ -99,6 +107,11 @@ func _ready() -> void:
 		field.set_siege(siege_def, int(sg.get("walls", 2)), int(sg.get("ladders", 4)))
 	elif setup.has("town"):
 		field.set_town(setup.town)
+	elif setup.has("river"):
+		field.set_river(setup.river)
+	elif in_hideout():
+		camp_spots = _camp_layout()
+		field.set_camp(camp_spots)
 	field.build(str(setup.get("terrain", "plains")), rules.num("battle", "field", 300), int(setup.get("seed", 1)),
 		bool(setup.get("night", false)))
 	if not _headless:
@@ -126,6 +139,10 @@ func _ready() -> void:
 			hud.show_map = true                 # tests: screenshot with the battle overview open
 	if setup.get("arena", false):
 		message("比武开始！木兵器，打倒对手即胜 · Tab 认输", Color("f2c75c"))
+	elif in_hideout():
+		message("摸进匪巢：贼人三五成群守在篝火边，惊动了才会杀过来，打倒一拨又会从帐篷里出来一拨 · 你倒下则突袭失败 · Backspace 全图", Color("f2c75c"))
+	elif on_river():
+		message("江贼的快船靠上来了，接舷！守住船舷，把贼人砍下水 · 落水会慢慢淹没，靠近船舷可爬回 · Backspace 全图", Color("f2c75c"))
 	elif siege_def >= 0:
 		var objective := "守住梯口，击退攻方" if player_side == siege_def else "登城击败守军"
 		message("%s 架云梯靠上了城墙 · %s · Backspace 全图" % [field.siege.ladders.size(), objective], Color("f2c75c"))
@@ -205,6 +222,8 @@ func _deploy() -> void:
 		roster.shuffle()
 		# better troops tend to be at the front of the queue (like a party's roster order)
 		roster.sort_custom(func(x, y): return int(rules.troops.get(x, {}).get("tier", 1)) > int(rules.troops.get(y, {}).get("tier", 1)))
+		if in_hideout() and s != player_side:
+			roster.reverse()           # in the lair the rabble is met first; the leader and his men wait at the last fire
 		reserves[s] = roster
 		totals[s] = roster.size() + (1 if not heroes[s].is_empty() else 0) + heroes[s].get("companions", []).size()
 		initial_total[s] = totals[s]
@@ -220,6 +239,9 @@ func _deploy() -> void:
 			var origin := _spawn_center(s) + Vector3(0, 0, 6.0 * (1 if s == 0 else -1))
 			if is_pl and s == siege_def:
 				origin = field.wall_point(0.0, 0.5)
+			if on_river():
+				origin = field.deck_spot(s, _deck_n[s])
+				_deck_n[s] += 3
 			var a := _spawn(s, str(h.get("troop", "")), origin,
 				h.get("loadout", {}), str(h.get("name", "")), is_pl)
 			if is_pl:
@@ -229,9 +251,15 @@ func _deploy() -> void:
 			for i in comps.size():
 				var c: Dictionary = comps[i]
 				var side_off := Vector3(2.4 * (1 + i / 2) * (1 if i % 2 == 0 else -1), 0, 0)
+				if on_river():
+					side_off = field.deck_spot(s, _deck_n[s]) - origin
+					_deck_n[s] += 1
 				var ca := _spawn(s, str(c.get("troop", "")), origin + side_off, c.get("loadout", {}), str(c.get("name", "")), false)
 				ca.set_meta("companion", str(c.get("companion", "")))
 				companion_agents.append(ca)
+		if in_hideout() and s != player_side:
+			_camp_fill()
+			continue
 		_spawn_wave(s, share[s] - (1 if not heroes[s].is_empty() else 0) - heroes[s].get("companions", []).size())
 	if auto and player:
 		player.is_player = false            # the AI plays your character (tests / spectating)
@@ -290,6 +318,8 @@ func _side_facing(s: int) -> float:
 func _spawn_center(s: int) -> Vector3:
 	if siege_def >= 0:
 		return field.siege_point(0.0, 48.0) if s == siege_def else field.siege_point(0.0, -55.0)
+	if on_river():
+		return field.deck_spot(s, 0)
 	var z := float(setup.get("spawn_gap", rules.num("battle", "spawn_gap", 110))) * 0.5 * (1 if s == 0 else -1)
 	return Vector3(0, 0, z)
 
@@ -304,6 +334,12 @@ func _spawn_wave(s: int, n: int) -> void:
 		var lo := rules.loadout(tid)
 		var g := "cav" if not dismounted and lo.horse != "" else ("arc" if not lo.ranged.is_empty() else "inf")
 		groups[g].append(tid)
+	if on_river():
+		# on the water every man stands where there is deck: the boat for you, the skiffs for them
+		for tid in take:
+			_spawn(s, tid, field.deck_spot(s, _deck_n[s]))
+			_deck_n[s] += 1
+		return
 	var c := _spawn_center(s)
 	var fwd := Vector3(0, 0, -1) if s == 0 else Vector3(0, 0, 1)
 	var rightv := Vector3(1, 0, 0) if s == 0 else Vector3(-1, 0, 0)
@@ -396,7 +432,10 @@ func _physics_process(dt: float) -> void:
 		_cmd_t = 1.0
 		_center_cache.clear()              # the commander sees positions after movement
 		_enemy_commander(false)
-		_reinforce()
+		if in_hideout():
+			_camp_tick()
+		else:
+			_reinforce()
 	_morale_t -= dt
 	if _morale_t <= 0.0:
 		_morale_t = rules.num("morale", "rout_check", 1.5)
@@ -405,6 +444,15 @@ func _physics_process(dt: float) -> void:
 	if _capture_path != "" and time >= _capture_at:
 		var path := _capture_path
 		_capture_path = ""
+		for a2 in OS.get_cmdline_user_args():
+			if a2.begins_with("--capture-cam="):
+				# tests: shoot from a fixed spot (x,y,z) looking at the middle of the field
+				var v := a2.substr(14).split_floats(",")
+				ctrl.set_process(false)
+				ctrl.set_physics_process(false)
+				var cam := get_viewport().get_camera_3d()
+				cam.look_at_from_position(Vector3(v[0], v[1], v[2]), Vector3(0, 1.0, 0))
+				await get_tree().process_frame
 		await RenderingServer.frame_post_draw
 		get_viewport().get_texture().get_image().save_png(path)
 		get_tree().quit()
@@ -630,21 +678,30 @@ func enemy_center(s: int) -> Vector3:
 
 
 func retreat_point(a: Agent) -> Vector3:
+	if on_river():
+		return field.river_flee(a.global_position, a.side)
 	var half := rules.num("battle", "field", 300) * 0.5
 	return Vector3(clampf(a.global_position.x, -half + 20, half - 20), 0, half if a.side == 0 else -half)
 
 
 func _at_edge(a: Agent) -> bool:
+	if on_river():
+		# over the side: he jumps into the river and swims for the bank
+		return field.in_water(a.global_position) or field.deck_edge(a.global_position) < 0.7
 	var half := rules.num("battle", "field", 300) * 0.5 - rules.num("battle", "edge_margin", 6)
 	return absf(a.global_position.x) > half or absf(a.global_position.z) > half
 
 
 # ------------------------------------------------------------------ orders & formations
 func order_of(a: Agent) -> Dictionary:
+	if a.has_meta("post"):
+		return a.get_meta("post")          # a bandit at his fire, not yet alerted
 	return orders[a.side].get(a.order_key(), {"type": "charge"})
 
 
 func slot_of(a: Agent) -> Vector3:
+	if a.has_meta("post"):
+		return a.get_meta("post").pos
 	var p = _slots.get(a.get_instance_id())
 	if p == null:
 		return order_of(a).get("pos", a.global_position)
@@ -696,7 +753,7 @@ func _assign_slots() -> void:
 				var col := k % cols
 				var row := k / cols
 				var p: Vector3 = c + rv * (col - (mini(cols, lst.size()) - 1) * 0.5) * sp - fwd * row * sp * 1.25
-				_slots[lst[k].get_instance_id()] = field.ground(p)
+				_slots[lst[k].get_instance_id()] = field.ground(p) if not on_river() else field.onto_deck(p, s)
 
 
 ## Siege defenders' posts: archers spread along the wall walk, infantry in knots at the ladder heads
@@ -858,6 +915,8 @@ func _enemy_commander(first: bool) -> void:
 			continue
 		if s == player_side and first and not auto:
 			continue
+		if in_hideout() and s != player_side:
+			continue                # bandits in their lair have no battle line: each band fights for itself
 		var o: Dictionary = orders[s]
 		var c := _spawn_center(s)
 		var fwd := Vector3(0, 0, -1) if s == 0 else Vector3(0, 0, 1)
@@ -942,6 +1001,8 @@ func _morale() -> void:
 	for s in 2:
 		if s == siege_def:
 			continue                # a garrison has nowhere to run: it holds the wall to the last
+		if in_hideout() and s != player_side:
+			continue                # cornered in their own lair, bandits fight to the last (Warband)
 		var lost := 0
 		for a in agents:
 			if a.side == s and (not a.alive() or a.routed):
@@ -978,11 +1039,135 @@ func _check_end() -> void:
 		if remaining[s] == 0 and reserves[s].is_empty():
 			end_battle(1 - s, "")
 			return
+	if in_hideout():
+		# Warband: if you fall in a hideout the raid has failed; else the next band comes out of the tents
+		if remaining[player_side] == 0 or (player and not auto and not player.alive()):
+			end_battle(1 - player_side, "")
+		elif remaining[1 - player_side] == 0:
+			_camp_fill()
+		return
 	if remaining[0] > 0 and remaining[1] > 0:
 		return
 	phase_pending = true
 	if _headless or auto or not player or not player.alive():
 		continue_phase()
+
+
+func in_hideout() -> bool:
+	return setup.has("hideout")
+
+
+## The hideout's fires: winding from the outskirts (near your men) to the leader's camp at the far end.
+func _camp_layout() -> Array:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = int(setup.get("seed", 1)) + 707
+	var n := int(rules.num("hideout", "fires", 6))
+	var out: Array = []
+	for i in n:
+		var t := float(i) / float(maxi(1, n - 1))
+		var z := lerpf(20.0, -58.0, t) * (1 if player_side == 0 else -1)
+		var x := 0.0 if i == n - 1 else rng.randf_range(12.0, 26.0) * (1.0 if i % 2 == 0 else -1.0)
+		out.append(Vector3(x, 0, z))
+	return out
+
+
+## Post bands round the fires while there is room under the cap (Warband keeps only a few alive at a time).
+func _camp_fill() -> void:
+	var s := 1 - player_side
+	var cap := int(rules.num("hideout", "live", 9))
+	var band := int(rules.num("hideout", "band", 4))
+	while not reserves[s].is_empty():
+		var live := 0
+		for a: Agent in agents:
+			if a.side == s and a.active():
+				live += 1
+		var n := mini(reserves[s].size(), band)
+		if reserves[s].size() - n < band - 1:
+			n = reserves[s].size()        # the last few go with the leader
+		if live > 0 and live + n > cap:
+			return
+		_camp_band(n)
+
+
+func _camp_band(n: int) -> void:
+	var s := 1 - player_side
+	var idx := mini(_camp_next, camp_spots.size() - 1)
+	# never pop up in the middle of your men: if they are already at that fire, the band comes from further in
+	while idx < camp_spots.size() - 1 and _raiders_near(camp_spots[idx], 18.0):
+		idx += 1
+	_camp_next = idx + 1
+	var c: Vector3 = field.ground(camp_spots[idx])
+	var take: Array = reserves[s].slice(0, n)
+	reserves[s] = reserves[s].slice(n)
+	var g := {"spot": c, "agents": [], "alerted": false, "lead": reserves[s].is_empty()}
+	var a0 := randf() * TAU
+	for i in take.size():
+		var ang := a0 + TAU * i / take.size()
+		var p := c + Vector3(cos(ang), 0, sin(ang)) * randf_range(2.4, 3.6)
+		var a := _spawn(s, str(take[i]), p)
+		var dir := c - a.global_position
+		var yaw := atan2(-dir.x, -dir.z)     # facing the fire
+		a.heading = yaw
+		a.intent_yaw = yaw
+		a.rotation.y = yaw
+		a.set_meta("post", {"type": "hold", "pos": a.global_position, "facing": yaw, "hold_fire": true})
+		g.agents.append(a)
+	_camp_groups.append(g)
+	if _camp_seen:
+		# a fresh band: the fight has been heard all over the camp, they come out ready
+		_camp_alert(g)
+
+
+func _raiders_near(p: Vector3, r: float) -> bool:
+	for a: Agent in agents:
+		if a.side == player_side and a.active() and Vector2(a.position.x - p.x, a.position.z - p.z).length() < r:
+			return true
+	return false
+
+
+## Once a second: a band sees you coming (or is hit) and leaves its fire; then the gaps are refilled.
+func _camp_tick() -> void:
+	var sight := rules.num("hideout", "sight_night" if setup.get("night", false) else "sight", 26.0)
+	for g: Dictionary in _camp_groups:
+		if g.alerted:
+			continue
+		var hit := _raiders_near(g.spot, sight)
+		for a: Agent in g.agents:
+			if is_instance_valid(a) and (not a.alive() or a.hp < a.max_hp):
+				hit = true
+		if hit:
+			_camp_alert(g)
+	_camp_fill()
+
+
+func _camp_alert(g: Dictionary) -> void:
+	g.alerted = true
+	for a: Agent in g.agents:
+		if is_instance_valid(a) and a.has_meta("post"):
+			a.remove_meta("post")
+			a.ai["next"] = 0.0
+	if g.lead:
+		message("匪首带着亲随杀出来了！", Color("ff8f8f"))
+	elif not _camp_seen:
+		message("贼人发现了你们！", Color("ff8f8f"))
+	_camp_seen = true
+	stat("camp_bands")
+
+
+## A fight on the water (setup["river"]): see BattleField.set_river.
+func on_river() -> bool:
+	return not field.river.is_empty()
+
+
+## A man in the river: armour drags him down. Called once a second while he is in the water.
+func drown(a: Agent) -> void:
+	var dmg := (3.0 + 0.15 * float(a.armor + a.head_armor)) * damage_scale(a)
+	if a == player and time - _drown_msg_t > 5.0:
+		_drown_msg_t = time
+		message("你在江水里挣扎！快靠向船舷爬上去", Color("e08a5a"))
+	sound("thud", a.global_position, -12.0)
+	a.take_hit(dmg, null, false, true)
+	stat("drowning")
 
 
 func _retire_routed(a: Agent) -> void:
@@ -1394,7 +1579,7 @@ func on_agent_down(a: Agent) -> void:
 		var by: Agent = a.last_attacker
 		stat("down_s%d_lv%d_by_%s" % [a.side, field.level(a.global_position), "fall" if by == null else ("arrow" if by.using_ranged else "melee")])
 	if a == player:
-		message("你被打倒了！按 Tab 让部下继续作战", Color("ff6b5b"))
+		message("你被打倒了！突袭失败，部下把你拖出了匪巢" if in_hideout() else "你被打倒了！按 Tab 让部下继续作战", Color("ff6b5b"))
 		if auto:
 			return
 	if a.hero_name != "" and a != player:

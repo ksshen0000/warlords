@@ -270,6 +270,7 @@ func allowed_dirs() -> Array:
 
 ## The character's skills and proficiencies (the player, companions; empty for ordinary troops).
 var char_stats: Dictionary = {}
+var _drown_t := 0.0                  # seconds in the river since the last gulp of water
 var shield_hp := 0.0                 # durability left (shields with no "hp" never break)
 var shield_max := 0.0
 
@@ -418,6 +419,8 @@ func release_attack() -> void:
 	if state != READY:
 		return
 	battle.stat("swings")
+	if not ranged.is_empty() and not mounted:
+		battle.stat("archer_swings")        # archers who slung the bow and drew the sword
 	if mounted and not couched:
 		battle.stat("cav_swings")
 	if state_t >= ready_time():
@@ -640,6 +643,13 @@ func step(dt: float) -> void:
 			switch_t = 0.0
 	if braced and not can_brace():
 		braced = false
+	if alive() and battle.field.in_water(position):
+		_drown_t += dt
+		if _drown_t >= 1.0:
+			_drown_t -= 1.0
+			battle.drown(self)
+	else:
+		_drown_t = 0.0
 	match state:
 		READY:
 			if tilt_target != null and not is_player:
@@ -724,6 +734,8 @@ func _move(dt: float) -> void:
 			mult = 0.0                        # a braced spearman stands his ground
 		if battle.siege_def >= 0 and battle.field.on_ladder(position):
 			mult *= tuning.ladder_speed     # hand over hand up a scaling ladder
+		if battle.field.in_water(position):
+			mult *= 0.35                    # swimming, in clothes and mail
 		var m := intent_move.limit_length(1.0)
 		if m.length() > 0.01 and m.normalized().dot(forward()) < -0.3:
 			mult *= tuning.backward
@@ -752,6 +764,8 @@ func _move(dt: float) -> void:
 		# siege works: no walking up a wall face (slide along it instead); stepping off an edge drops you
 		var y0 := f.height_at(p.x, p.z)
 		var step_ceiling := maxf(y0, p.y) if jumping else y0
+		if f.in_water(p):
+			step_ceiling = y0 + 3.0       # in the river: haul yourself up over the side of a boat
 		var max_drop := INF if is_player else MAX_DROP    # only you may jump off on purpose
 		if ground - step_ceiling <= MAX_STEP and y0 - ground <= max_drop:
 			p.x = nx
@@ -939,8 +953,8 @@ func pose() -> Dictionary:
 			if shield_up():
 				# the shield up in front: its rim at the eyes, covering face and chest; the weapon held back
 				# at the right shoulder, ready to strike over it
-				larm = Vector3(0.4, 0.2, -0.9)
-				lreach = 0.4
+				larm = Vector3(0.85, -0.04, -0.55)
+				lreach = 0.44
 				arm = Vector3(0.45, -0.15, -0.55)
 				wdir = Vector3(0.1, 0.9, 0.35)
 				reach = 0.45
@@ -1028,8 +1042,9 @@ func pose() -> Dictionary:
 	if long_weapon and state in [IDLE, RECOVER, BLOCK] and not couched:
 		arm = Vector3(0.2, -0.1, -1.0)
 		wdir = Vector3(0.0, 0.25, -1.0) if state != BLOCK else wdir
-		larm = Vector3(-0.05, -0.15, -1.0)      # both hands on the shaft
-		lreach = 0.55
+		if not shield_up():
+			larm = Vector3(-0.05, -0.15, -1.0)      # both hands on the shaft (a shield keeps the left arm)
+			lreach = 0.55
 	if braced:
 		# 顶枪: crouched, the butt low behind, the point up at a horse's chest
 		arm = Vector3(0.12, -0.32, -0.95)

@@ -43,6 +43,377 @@ const STAIR_LEN := 9.0
 var town := {}                        # {} = none; else {kind, radius, layout: TownLayout, roof: Color}
 
 
+# ---- a fight on the water (setup["river"]): your hired boat (boat 0, side 0) with the river pirates'
+# skiffs lashed along its near side (boats 1.., side 1). Only the decks can be stood on; between and around
+# them is the river. Like the siege works, the decks are folded into height_at(): nobody walks off an edge
+# (MAX_DROP) except you, and a man in the water swims slowly, drowns by degrees, and can climb back aboard.
+var river := {}                       # {} = none; else {boats: [{cx, cz, hl, hw, taper, deck, side}], cabin: Rect2}
+const WATER_STAND := -1.25            # where a man in the river "stands" (treading water, head above it)
+const RIVER_BED := -3.2
+const RIVER_HALF := 82.0              # open water out to here (z); the banks rise beyond
+
+# ---- a bandit hideout (setup["hideout"]): campfires with tents round them, from the outskirts in to the
+# leader's camp (the last). The bands are posted round these fires (see Battle._camp_fill).
+var camp: Array = []                  # [Vector3] fire positions; [] = no camp
+
+
+## Call before build(): one hired boat and `skiffs` (1..3) pirate skiffs alongside it.
+func set_river(cfg: Dictionary) -> void:
+	var n := clampi(int(cfg.get("skiffs", 2)), 1, 3)
+	var boats: Array = [{"cx": 0.0, "cz": 3.6, "hl": 13.0, "hw": 3.0, "taper": 3.2, "deck": 1.4, "side": 0}]
+	var xs: Array = [[0.0], [-6.6, 6.6], [-13.0, 0.0, 13.0]][n - 1]
+	for x in xs:
+		boats.append({"cx": float(x), "cz": -1.4, "hl": 6.2, "hw": 2.0, "taper": 2.0, "deck": 1.1, "side": 1})
+	# the boat's cabin aft (舱): a roofed box, cover from arrows, and a wall to fight around
+	river = {"boats": boats, "cabin": Rect2(6.4, 3.6 - 1.9, 3.8, 3.8)}
+
+
+## Half the beam of boat b at x (its ends narrow to a bow and a stern); -1 off its length.
+func _beam(b: Dictionary, x: float) -> float:
+	var dx := absf(x - float(b.cx))
+	var hl: float = b.hl
+	if dx > hl:
+		return -1.0
+	var straight := hl - float(b.taper)
+	if dx <= straight:
+		return b.hw
+	return lerpf(float(b.hw), float(b.hw) * 0.35, (dx - straight) / float(b.taper))
+
+
+## Which boat's deck (x, z) is on, or -1 in the water.
+func boat_at(x: float, z: float) -> int:
+	var boats: Array = river.boats
+	for i in boats.size():
+		var w := _beam(boats[i], x)
+		if w > 0.0 and absf(z - float(boats[i].cz)) <= w:
+			return i
+	return -1
+
+
+func _river_h(x: float, z: float) -> float:
+	var i := boat_at(x, z)
+	if i < 0:
+		return WATER_STAND
+	var c: Rect2 = river.cabin
+	if i == 0 and c.has_point(Vector2(x, z)):
+		return float(river.boats[0].deck) + 2.3
+	return river.boats[i].deck
+
+
+## In the water (overboard)?
+func in_water(p: Vector3) -> bool:
+	return not river.is_empty() and boat_at(p.x, p.z) < 0
+
+
+## How far p is from the edge of the deck it stands on (0 in the water).
+func deck_edge(p: Vector3) -> float:
+	var i := boat_at(p.x, p.z)
+	if i < 0:
+		return 0.0
+	var b: Dictionary = river.boats[i]
+	var w := _beam(b, p.x)
+	return minf(w - absf(p.z - float(b.cz)), float(b.hl) - absf(p.x - float(b.cx)))
+
+
+## Where the skiff k lies against the boat: the x span both share, and the seam's z.
+func _seam(k: int) -> Array:
+	var m: Dictionary = river.boats[0]
+	var b: Dictionary = river.boats[k]
+	var lo := maxf(float(b.cx) - float(b.hl) + float(b.taper), float(m.cx) - float(m.hl) + float(m.taper))
+	var hi := minf(float(b.cx) + float(b.hl) - float(b.taper), float(m.cx) + float(m.hl) - float(m.taper))
+	return [lo, hi, float(m.cz) - float(m.hw)]
+
+
+func _deck_pt(x: float, z: float) -> Vector3:
+	return Vector3(x, height_at(x, z), z)
+
+
+## On the water: from one boat to another by way of the seam where they are lashed together.
+func _river_way(from: Vector3, to: Vector3) -> Vector3:
+	var bf := boat_at(from.x, from.z)
+	var bt := boat_at(to.x, to.z)
+	if bf < 0 or bt < 0 or bf == bt:
+		return to
+	var k := bt if bf == 0 else bf
+	var sm := _seam(k)
+	var x := clampf(lerpf(from.x, to.x, 0.3), float(sm[0]) + 0.6, float(sm[1]) - 0.6)
+	var zc: float = sm[2]
+	var near := 0.75 if bf == 0 else -0.75          # this side of the seam
+	var pt := _deck_pt(x, zc + near)
+	if Vector2(from.x - pt.x, from.z - pt.z).length() < 0.9:
+		return _deck_pt(x, zc - near * 1.4)       # step across onto the other deck
+	return pt
+
+
+## The k-th place to stand on side s's decks at the start (the boat for you, the skiffs for them).
+func deck_spot(s: int, k: int) -> Vector3:
+	var boats: Array = river.boats
+	if s == 0:
+		var m: Dictionary = boats[0]
+		var zs := [1.1, 0.0, 2.1, -1.0]           # from the far rail in towards the seam
+		var spots: Array = []
+		for j in 19:
+			var x := float(m.cx) + (ceilf(j / 2.0) * (1.0 if j % 2 == 1 else -1.0)) * 1.05
+			for dz in zs:
+				var p := _deck_pt(x, float(m.cz) + float(dz))
+				if absf(p.y - float(m.deck)) < 0.01:
+					spots.append(p)
+		return spots[k % spots.size()]
+	var n := boats.size() - 1
+	var b: Dictionary = boats[1 + k % n]
+	var j := k / n
+	var col := j % 3
+	var row := (j / 3) % 9
+	var x2 := float(b.cx) + (ceilf(row / 2.0) * (1.0 if row % 2 == 1 else -1.0)) * 1.0
+	return _deck_pt(x2, float(b.cz) + (col - 1) * 1.05)
+
+
+## Somewhere on side s's own decks, nearest to p (formation slots that would lie in the river).
+func onto_deck(p: Vector3, s: int) -> Vector3:
+	var i := boat_at(p.x, p.z)
+	if i >= 0:
+		return _deck_pt(p.x, p.z)
+	var best := p
+	var bd := INF
+	for b: Dictionary in river.boats:
+		if int(b.side) != s:
+			continue
+		var straight := float(b.hl) - float(b.taper)
+		var q := Vector3(clampf(p.x, float(b.cx) - straight, float(b.cx) + straight), 0.0,
+			clampf(p.z, float(b.cz) - float(b.hw) + 0.5, float(b.cz) + float(b.hw) - 0.5))
+		var d := Vector2(q.x - p.x, q.z - p.z).length()
+		if d < bd:
+			bd = d
+			best = q
+	return _deck_pt(best.x, best.z)
+
+
+## Where a man flees to: over his own boat's far side into the river.
+func river_flee(p: Vector3, s: int) -> Vector3:
+	var q := onto_deck(p, s)
+	return Vector3(q.x, q.y, q.z + (8.0 if s == 0 else -8.0))
+
+
+## The river and the boats: water out to the horizon between the banks, your boat (a plank-decked
+## river junk with a matting sail and a cabin aft) and the pirates' low skiffs lashed alongside.
+func _build_river() -> void:
+	var boats: Array = river.boats
+	# the mast is a post to steer round, like a tree
+	var m0: Dictionary = boats[0]
+	var mast := Vector3(float(m0.cx) - 2.0, float(m0.deck), float(m0.cz))
+	var tr := [mast, 0.35]
+	trees.append(tr)
+	var ck := Vector2i(floori(mast.x / 8.0), floori(mast.z / 8.0))
+	if not _tree_grid.has(ck):
+		_tree_grid[ck] = []
+	_tree_grid[ck].append(tr)
+	if DisplayServer.get_name() == "headless":
+		return
+	# water
+	var water := MeshInstance3D.new()
+	var pm := PlaneMesh.new()
+	pm.size = Vector2(size * 3.0, (RIVER_HALF + 30.0) * 2.0)
+	pm.subdivide_width = 0
+	water.mesh = pm
+	var wm := ShaderMaterial.new()
+	wm.shader = _water_shader()
+	water.material_override = wm
+	water.position = Vector3(0, -0.02, 0)
+	add_child(water)
+	# hulls
+	var plank: StandardMaterial3D = TownLayout.tex_mat("planks", Color("9a7a55"), 1.0).duplicate()
+	var plank_dark: StandardMaterial3D = TownLayout.tex_mat("planks", Color("5e4630"), 1.0).duplicate()
+	plank.cull_mode = BaseMaterial3D.CULL_DISABLED
+	plank_dark.cull_mode = BaseMaterial3D.CULL_DISABLED
+	for i in boats.size():
+		var b: Dictionary = boats[i]
+		var deck_st := SurfaceTool.new()
+		deck_st.begin(Mesh.PRIMITIVE_TRIANGLES)
+		var hull_st := SurfaceTool.new()
+		hull_st.begin(Mesh.PRIMITIVE_TRIANGLES)
+		var y: float = b.deck
+		var bottom := -0.55
+		var n := 24
+		var hl: float = b.hl
+		var cx: float = b.cx
+		var cz: float = b.cz
+		for k in n:
+			var x0 := cx - hl + 2.0 * hl * k / n
+			var x1 := cx - hl + 2.0 * hl * (k + 1) / n
+			var w0 := _beam(b, x0 + 0.001 if k == 0 else x0)
+			var w1 := _beam(b, x1 - 0.001 if k == n - 1 else x1)
+			# the ends sweep up a little (bow and stern), the deck stays level to walk on
+			var r0 := 0.35 * pow(absf(x0 - cx) / hl, 4.0)
+			var r1 := 0.35 * pow(absf(x1 - cx) / hl, 4.0)
+			_tri(deck_st, Vector3(x0, y, cz - w0), Vector3(x1, y, cz - w1), Vector3(x1, y, cz + w1))
+			_tri(deck_st, Vector3(x0, y, cz - w0), Vector3(x1, y, cz + w1), Vector3(x0, y, cz + w0))
+			for sd in [-1.0, 1.0]:
+				var a := Vector3(x0, y + 0.12 + r0, cz + sd * w0)
+				var c := Vector3(x1, y + 0.12 + r1, cz + sd * w1)
+				var a2 := Vector3(x0, bottom, cz + sd * w0 * 0.62)
+				var c2 := Vector3(x1, bottom, cz + sd * w1 * 0.62)
+				if sd > 0:
+					_tri(hull_st, a, c, c2)
+					_tri(hull_st, a, c2, a2)
+				else:
+					_tri(hull_st, a, c2, c)
+					_tri(hull_st, a, a2, c2)
+		# transoms at bow and stern
+		for e in [-1.0, 1.0]:
+			var xe: float = cx + float(e) * (hl - 0.001)
+			var we := _beam(b, xe)
+			var re := 0.35
+			var p1 := Vector3(xe, y + 0.12 + re, cz - we)
+			var p2 := Vector3(xe, y + 0.12 + re, cz + we)
+			var p3 := Vector3(xe, bottom, cz + we * 0.62)
+			var p4 := Vector3(xe, bottom, cz - we * 0.62)
+			if e > 0:
+				_tri(hull_st, p1, p2, p3)
+				_tri(hull_st, p1, p3, p4)
+			else:
+				_tri(hull_st, p1, p3, p2)
+				_tri(hull_st, p1, p4, p3)
+		deck_st.generate_normals()
+		hull_st.generate_normals()
+		deck_st.generate_tangents()
+		var dm := MeshInstance3D.new()
+		dm.mesh = deck_st.commit()
+		dm.material_override = plank if i == 0 else plank_dark
+		add_child(dm)
+		var hm := MeshInstance3D.new()
+		hm.mesh = hull_st.commit()
+		var hull_mat := StandardMaterial3D.new()
+		hull_mat.albedo_color = Color("4a3524") if i == 0 else Color("3a2c20")
+		hull_mat.roughness = 0.9
+		hull_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+		hm.material_override = hull_mat
+		add_child(hm)
+	# fittings: rails on the far sides, the cabin, the mast and sail, oars on the skiffs
+	var st := Art.begin()
+	var wood := Color("6b4c30")
+	var dark := Color("3e2d1e")
+	var b0: Dictionary = boats[0]
+	var y0: float = b0.deck
+	var straight0 := float(b0.hl) - float(b0.taper)
+	# the boat's rail along its far (+z) side and round the stern and bow
+	var xs: Array = []
+	var k2 := -float(b0.hl) + 0.4
+	while k2 < float(b0.hl) - 0.4:
+		xs.append(k2)
+		k2 += 1.2
+	for x in xs:
+		var w := _beam(b0, x)
+		Art.box(st, Vector3(0.1, 0.55, 0.1), Vector3(x, y0 + 0.28, float(b0.cz) + w - 0.05), dark)
+		if absf(x) > straight0:
+			Art.box(st, Vector3(0.1, 0.55, 0.1), Vector3(x, y0 + 0.28, float(b0.cz) - w + 0.05), dark)
+	Art.box(st, Vector3(2.0 * float(b0.hl) - 0.8, 0.08, 0.12), Vector3(float(b0.cx), y0 + 0.56, float(b0.cz) + float(b0.hw) - 0.05), wood)
+	# the cabin: plank walls, a curved matting roof
+	var c: Rect2 = river.cabin
+	var cc := c.get_center()
+	Art.box(st, Vector3(c.size.x, 2.0, c.size.y), Vector3(cc.x, y0 + 1.0, cc.y), Color("7a5a3a"))
+	for j in 6:
+		var t := float(j) / 5.0
+		var zz := c.position.y + t * c.size.y
+		var lift := sin(t * PI) * 0.45
+		Art.box(st, Vector3(c.size.x + 0.5, 0.08, c.size.y / 5.0 + 0.08), Vector3(cc.x, y0 + 2.05 + lift, zz), Color("8a7448"))
+	Art.box(st, Vector3(0.06, 1.3, 0.9), Vector3(c.position.x - 0.01, y0 + 0.75, cc.y), Color("2a1e14"))   # the cabin door
+	# the stern sweep (舵) and a lantern post
+	Art.box(st, Vector3(3.2, 0.12, 0.16), Vector3(float(b0.cx) + float(b0.hl) + 1.0, y0 + 0.4, float(b0.cz)), wood,
+		Basis(Vector3.FORWARD, -0.35))
+	# mast and the battened matting sail, furled half-way
+	Art.box(st, Vector3(0.28, 10.0, 0.28), mast + Vector3(0, 5.0, 0), dark)
+	for j in 7:
+		var yy := mast.y + 4.2 + j * 0.75
+		Art.box(st, Vector3(5.2 - j * 0.15, 0.7, 0.05), Vector3(mast.x + 0.4, yy, mast.z + 0.12), Color("b89a68").darkened(0.06 * (j % 2)))
+		Art.box(st, Vector3(5.4 - j * 0.15, 0.07, 0.09), Vector3(mast.x + 0.4, yy + 0.36, mast.z + 0.15), dark)
+	# rigging lines down to the rails
+	for zz in [-2.6, 2.6]:
+		var top := mast + Vector3(0, 9.6, 0)
+		var foot := Vector3(mast.x, y0 + 0.5, float(b0.cz) + zz)
+		var d := foot - top
+		Art.box(st, Vector3(0.03, d.length(), 0.03), (top + foot) * 0.5, Color("2c2418"), Basis(Vector3.RIGHT, atan2(d.z, -d.y)))
+	# a few bales and jars on deck: travellers' goods
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 77
+	for j in 5:
+		var x := float(b0.cx) - straight0 + rng.randf_range(0.5, 4.5)
+		var z := float(b0.cz) + float(b0.hw) - 0.55
+		if j % 2 == 0:
+			Art.box(st, Vector3(0.8, 0.55, 0.6), Vector3(x + j * 1.3, y0 + 0.28, z), Color("a68a5a"))
+		else:
+			Art.box(st, Vector3(0.42, 0.6, 0.42), Vector3(x + j * 1.3, y0 + 0.3, z), Color("5d4a36"))
+	# the skiffs: oars out on the far side, a low rail, grappling lines to the boat
+	for i in range(1, boats.size()):
+		var b: Dictionary = boats[i]
+		var y: float = b.deck
+		var far := float(b.cz) - float(b.hw)
+		for j in 5:
+			var x := float(b.cx) - 3.2 + j * 1.6
+			Art.box(st, Vector3(0.08, 0.08, 3.4), Vector3(x, y - 0.25, far - 1.2), wood, Basis(Vector3.RIGHT, -0.3))
+			Art.box(st, Vector3(0.1, 0.35, 0.1), Vector3(x + 0.8, y + 0.18, far + 0.06), dark)
+		Art.box(st, Vector3(2.0 * float(b.hl) - 4.2, 0.07, 0.1), Vector3(float(b.cx), y + 0.35, far + 0.06), wood)
+		for j in 2:
+			var x: float = float(b.cx) + (j * 2 - 1) * 2.5
+			var a := Vector3(x, y + 0.3, float(b.cz) + float(b.hw) - 0.3)
+			var e := Vector3(x + 0.3, y0 + 0.3, a.z + 1.0)
+			var d := e - a
+			Art.box(st, Vector3(0.04, 0.04, d.length()), (a + e) * 0.5, Color("2c2418"), Basis.looking_at(d, Vector3.UP))
+	Art.add(self, st.commit())
+	# reeds along the banks
+	var reeds := Art.begin()
+	var rr := RandomNumberGenerator.new()
+	rr.seed = 913
+	for j in 420:
+		var x := rr.randf_range(-size * 0.75, size * 0.75)
+		var zs := 1.0 if j % 2 == 0 else -1.0
+		var z := zs * rr.randf_range(RIVER_HALF + 3.0, RIVER_HALF + 14.0)
+		var hgt := rr.randf_range(0.8, 1.8)
+		var g := maxf(terrain_at(x, z), -0.4)
+		Art.box(reeds, Vector3(0.05, hgt, 0.05), Vector3(x, g + hgt * 0.5, z), Color("7d8a4a").darkened(rr.randf() * 0.3),
+			Basis(Vector3.FORWARD, rr.randf_range(-0.2, 0.2)))
+	Art.add(self, reeds.commit())
+
+
+static func _tri(st: SurfaceTool, a: Vector3, b: Vector3, c: Vector3) -> void:
+	for v: Vector3 in [a, b, c]:
+		st.set_uv(Vector2(v.x, v.z) * 0.5 + Vector2(0, v.y * 0.5))
+		st.add_vertex(v)
+
+
+static var _wshader: Shader
+
+
+static func _water_shader() -> Shader:
+	if _wshader:
+		return _wshader
+	_wshader = Shader.new()
+	_wshader.code = """
+shader_type spatial;
+render_mode cull_disabled;
+uniform vec3 deep : source_color = vec3(0.17, 0.27, 0.25);
+uniform vec3 shallow : source_color = vec3(0.33, 0.40, 0.31);
+float h(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float n(vec2 p){ vec2 i = floor(p); vec2 f = fract(p); f = f*f*(3.0-2.0*f);
+	return mix(mix(h(i), h(i+vec2(1,0)), f.x), mix(h(i+vec2(0,1)), h(i+vec2(1,1)), f.x), f.y); }
+void fragment(){
+	vec3 wp = (INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	vec2 p = wp.xz;
+	float t = TIME;
+	// the current runs along x: ripples drift downstream
+	float a = n(p * 0.35 + vec2(t * 0.25, 0.0)) + 0.5 * n(p * 1.1 + vec2(t * 0.6, t * 0.1));
+	float b = n(p * 0.35 + vec2(t * 0.25 + 0.7, 0.3)) + 0.5 * n(p * 1.1 + vec2(t * 0.6 + 0.4, t * 0.1));
+	vec3 nw = normalize(vec3((a - b) * 0.35, 1.0, (n(p * 0.5 - vec2(0.0, t * 0.1)) - 0.5) * 0.35));
+	NORMAL = normalize((VIEW_MATRIX * vec4(nw, 0.0)).xyz);
+	float edge = smoothstep(70.0, 90.0, abs(p.y));
+	ALBEDO = mix(deep, shallow, edge * 0.7 + a * 0.08);
+	ROUGHNESS = 0.32;
+	METALLIC = 0.0;
+	SPECULAR = 0.35;
+}
+"""
+	return _wshader
+
+
 ## Call before build(): lay out a town / castle / village from its seed.
 func set_town(cfg: Dictionary) -> void:
 	var lay := TownLayout.new()
@@ -92,6 +463,11 @@ func build(terrain_type: String, field_size: float, seed_value: int, night: bool
 				flat = clampf((float(town.radius) + 25.0 - r) / 25.0, 0.0, 1.0)
 				h *= 1.0 - flat
 				flat = 0.0
+			elif not river.is_empty():
+				# the river: a muddy bed under the water, banks rising beyond RIVER_HALF
+				var k := smoothstep(RIVER_HALF, RIVER_HALF + 24.0, absf(z))
+				h = lerpf(RIVER_BED + h * 0.15, 1.2 + absf(h) * 0.6, k)
+				flat = 0.0
 			elif not siege.is_empty():
 				# level ground before the wall and in the town (blend in from 40 m outside)
 				var u := z * float(siege.sd)
@@ -106,12 +482,18 @@ func build(terrain_type: String, field_size: float, seed_value: int, night: bool
 		_build_siege_works()
 	if not town.is_empty():
 		_build_town()
+	if not river.is_empty():
+		_build_river()
+	if not camp.is_empty():
+		_build_camp(seed_value)
 	_build_trees(int(look[3]) if siege.is_empty() and town.is_empty() else (6 if town.get("kind", "") == "village" else 0), seed_value)
 	if DisplayServer.get_name() != "headless":
 		_build_env(night, seed_value)
 
 
 func height_at(x: float, z: float) -> float:
+	if not river.is_empty():
+		return _river_h(x, z)
 	var g := terrain_at(x, z)
 	if siege.is_empty() and town.is_empty():
 		return g
@@ -120,7 +502,7 @@ func height_at(x: float, z: float) -> float:
 
 ## Siege works or a town: heights that block walking (see Agent kinematics).
 func has_works() -> bool:
-	return not siege.is_empty() or not town.is_empty()
+	return not siege.is_empty() or not town.is_empty() or not river.is_empty()
 
 
 ## Height of the siege works above the ground at (x, z): wall walk, ladders, stairs.
@@ -214,6 +596,8 @@ func _nearest(xs: Array, x: float) -> float:
 ## Where to walk next on the way from `from` to `to` (siege works: up and down the ladders and stairs,
 ## never off the side of one). Same point back when the way is open.
 func waypoint(from: Vector3, to: Vector3) -> Vector3:
+	if not river.is_empty():
+		return _river_way(from, to)
 	if siege.is_empty():
 		return to
 	var lf := level(from)
@@ -607,6 +991,153 @@ func _build_collision() -> void:
 	add_child(body)
 
 
+## Call before build(): a hideout's campfires (the last is the leader's).
+func set_camp(spots: Array) -> void:
+	camp = spots
+
+
+func _near_camp(x: float, z: float, r: float) -> bool:
+	for c: Vector3 in camp:
+		if Vector2(c.x - x, c.z - z).length() < r:
+			return true
+	return false
+
+
+## Tents round each fire (obstacles like trees), the fire itself, and a few logs to sit on.
+func _build_camp(seed_value: int) -> void:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = seed_value + 313
+	var show := DisplayServer.get_name() != "headless"
+	var body := StaticBody3D.new()
+	body.collision_layer = 1
+	add_child(body)
+	var canvas := StandardMaterial3D.new()
+	canvas.albedo_color = Color("7d6c50")
+	canvas.roughness = 0.95
+	canvas.cull_mode = BaseMaterial3D.CULL_DISABLED
+	var hide_mat := StandardMaterial3D.new()
+	hide_mat.albedo_color = Color("5a4632")
+	hide_mat.roughness = 0.95
+	hide_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	var wood := StandardMaterial3D.new()
+	wood.albedo_color = Color("4a3524")
+	var ember := StandardMaterial3D.new()
+	ember.albedo_color = Color("ff8a2a")
+	ember.emission_enabled = true
+	ember.emission = Color("ff7a1a")
+	ember.emission_energy_multiplier = 3.0
+	for ci in camp.size():
+		var c: Vector3 = ground(camp[ci])
+		var lead := ci == camp.size() - 1
+		var tents := 4 if lead else rng.randi_range(2, 3)
+		var a0 := rng.randf_range(0.0, TAU)
+		for k in tents:
+			var ang := a0 + TAU * k / tents + rng.randf_range(-0.3, 0.3)
+			var big := lead and k == 0
+			var r := (8.5 if big else 6.5) + rng.randf_range(0.0, 1.0)
+			var p := ground(c + Vector3(cos(ang), 0, sin(ang)) * r)
+			var L := 4.2 if big else 3.0
+			var W := 3.4 if big else 2.4
+			var H := 2.6 if big else 1.8
+			var yaw := -ang + PI * 0.5             # ridge runs round the fire, the door faces it
+			for e in [-0.35, 0.35]:
+				var tr := [p + Vector3(cos(ang + PI * 0.5), 0, sin(ang + PI * 0.5)) * L * e, W * 0.55]
+				trees.append(tr)
+				var ck := Vector2i(floori(tr[0].x / 8.0), floori(tr[0].z / 8.0))
+				if not _tree_grid.has(ck):
+					_tree_grid[ck] = []
+				_tree_grid[ck].append(tr)
+			var cs := CollisionShape3D.new()
+			var bx := BoxShape3D.new()
+			bx.size = Vector3(L, H * 0.8, W * 0.7)
+			cs.shape = bx
+			cs.position = p + Vector3(0, H * 0.4, 0)
+			cs.rotation.y = yaw
+			body.add_child(cs)
+			if show:
+				var st := SurfaceTool.new()
+				st.begin(Mesh.PRIMITIVE_TRIANGLES)
+				var hl := L * 0.5
+				var hw := W * 0.5
+				var r0 := Vector3(-hl, H, 0)
+				var r1 := Vector3(hl, H, 0)
+				for sd in [-1.0, 1.0]:
+					var b0 := Vector3(-hl, 0, hw * sd)
+					var b1 := Vector3(hl, 0, hw * sd)
+					_tri(st, r0, b0, b1)
+					_tri(st, r0, b1, r1)
+				_tri(st, Vector3(hl, 0, -hw), Vector3(hl, 0, hw), r1)       # the back is closed; the door is open
+				st.generate_normals()
+				var mi := MeshInstance3D.new()
+				mi.mesh = st.commit()
+				mi.material_override = hide_mat if rng.randf() < 0.4 else canvas
+				mi.position = p - Vector3(0, 0.05, 0)
+				mi.rotation.y = yaw
+				add_child(mi)
+				var pole := MeshInstance3D.new()
+				var pm := CylinderMesh.new()
+				pm.top_radius = 0.04
+				pm.bottom_radius = 0.05
+				pm.height = H + 0.4
+				pole.mesh = pm
+				pole.material_override = wood
+				pole.position = p + Vector3(0, (H + 0.4) * 0.5, 0)
+				add_child(pole)
+		if not show:
+			continue
+		# the fire: a ring of stones, crossed logs, embers and a flickering light
+		for k in 8:
+			var sa := TAU * k / 8.0
+			var stone := MeshInstance3D.new()
+			var sm := SphereMesh.new()
+			sm.radius = 0.16
+			sm.height = 0.2
+			stone.mesh = sm
+			var gm := StandardMaterial3D.new()
+			gm.albedo_color = Color("6a665e")
+			stone.material_override = gm
+			stone.position = c + Vector3(cos(sa) * 0.75, 0.06, sin(sa) * 0.75)
+			add_child(stone)
+		for k in 3:
+			var lg := MeshInstance3D.new()
+			var lm := CylinderMesh.new()
+			lm.top_radius = 0.07
+			lm.bottom_radius = 0.08
+			lm.height = 1.0
+			lg.mesh = lm
+			lg.material_override = wood
+			lg.position = c + Vector3(0, 0.12, 0)
+			lg.rotation = Vector3(PI * 0.5, TAU * k / 3.0, 0)
+			add_child(lg)
+		var glow := MeshInstance3D.new()
+		var gsm := SphereMesh.new()
+		gsm.radius = 0.32
+		gsm.height = 0.36
+		glow.mesh = gsm
+		glow.material_override = ember
+		glow.position = c + Vector3(0, 0.1, 0)
+		add_child(glow)
+		var light := OmniLight3D.new()
+		light.light_color = Color("ff9a4a")
+		light.light_energy = 2.2
+		light.omni_range = 11.0
+		light.position = c + Vector3(0, 1.0, 0)
+		add_child(light)
+		# logs to sit on round the fire
+		for k in 2:
+			var sa := a0 + PI * (0.25 + k)
+			var seat := MeshInstance3D.new()
+			var cm := CylinderMesh.new()
+			cm.top_radius = 0.18
+			cm.bottom_radius = 0.2
+			cm.height = 1.8
+			seat.mesh = cm
+			seat.material_override = wood
+			seat.position = ground(c + Vector3(cos(sa), 0, sin(sa)) * 2.0) + Vector3(0, 0.16, 0)
+			seat.rotation = Vector3(0, -sa, PI * 0.5)
+			add_child(seat)
+
+
 func _build_trees(n: int, seed_value: int) -> void:
 	if n <= 0:
 		return
@@ -619,10 +1150,15 @@ func _build_trees(n: int, seed_value: int) -> void:
 		var x := rng.randf_range(-size * 0.47, size * 0.47)
 		var z := rng.randf_range(-size * 0.47, size * 0.47)
 		# keep the deployment lines open
-		if absf(absf(z) - 55.0) < 14.0 and absf(x) < 45.0:
+		if absf(absf(z) - 55.0) < 14.0 and absf(x) < 45.0 and river.is_empty():
 			continue
+		if not river.is_empty() and terrain_at(x, z) < 0.9:
+			continue                      # no trees in the river
+		if _near_camp(x, z, 10.0):
+			continue                      # the camps are clearings
+		var y := terrain_at(x, z) if not river.is_empty() else height_at(x, z)
 		var s := rng.randf_range(0.8, 1.3)
-		placed.append(Transform3D(Basis().scaled(Vector3(s, s, s)), Vector3(x, height_at(x, z), z)))
+		placed.append(Transform3D(Basis().scaled(Vector3(s, s, s)), Vector3(x, y, z)))
 	var body := StaticBody3D.new()
 	body.collision_layer = 1
 	add_child(body)
@@ -654,7 +1190,10 @@ func _build_trees(n: int, seed_value: int) -> void:
 					var angle := decor.randf_range(0.0, TAU)
 					var origin := t.origin + Vector3(cos(angle), 0, sin(angle)) * decor.randf_range(1.4, 6.0)
 					var scale := decor.randf_range(0.62, 1.36)
-					tufts.append(Transform3D(Basis(Vector3.UP, angle).scaled(Vector3.ONE * scale), ground(origin)))
+					var at := ground(origin) if river.is_empty() else Vector3(origin.x, terrain_at(origin.x, origin.z), origin.z)
+					if not river.is_empty() and at.y < 0.3:
+						continue
+					tufts.append(Transform3D(Basis(Vector3.UP, angle).scaled(Vector3.ONE * scale), at))
 			add_child(art.understory(tufts))
 
 

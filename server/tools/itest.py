@@ -602,6 +602,11 @@ def t_boat():
     if pend.get("type") == "encounter":
         m = P.menu(w)
         check("江贼有对话立绘", "portrait" in m)
+        q = next(q for q in w.parties.values() if q.memo.get("river"))
+        st = WF.battle_setup(w, q, p)
+        check("江上开打是接舷战（船上、步战）", st.get("river", {}).get("skiffs", 0) >= 1 and st.get("dismounted"), st.get("river"))
+        check("江上只有船上的人参战", st["sides"][0]["parties"] == ["player"] and st["sides"][1]["parties"] == [q.id],
+              [sd["parties"] for sd in st["sides"]])
         P.act(w, "pay", {})
         w.player["pending"] = None
         B.boats._d["pirates_per_day"] = 0.0

@@ -125,7 +125,7 @@ func _draw() -> void:
 	var strength: Array[String] = []
 	for side in [me, 1 - me]:
 		var reserve: int = battle.reserves[side].size()
-		strength.append("%s  %d 人%s" % [battle.side_names[side], n[side], ("（援军 %d）" % reserve) if reserve > 0 else ""])
+		strength.append("%s  %d 人%s" % [battle.side_names[side], n[side], (("（帐篷里 %d）" if battle.in_hideout() and side != battle.player_side else "（援军 %d）") % reserve) if reserve > 0 else ""])
 	var sel: Array[String] = []
 	if not battle.setup.get("arena", false):
 		for g in battle.ctrl.selected:

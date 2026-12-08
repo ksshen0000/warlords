@@ -58,6 +58,8 @@ def _army_mates(w: World, p: Party, center) -> list[Party]:
 
 def gather_sides(w: World, att: Party, dfn: Party) -> tuple[list[Party], list[Party]]:
     center = dfn.pos
+    if att.memo.get("boat") or dfn.memo.get("boat"):
+        return [att], [dfn]            # 江上: only those in the boats fight; nobody on the banks can join
     A, D = [att] + _army_mates(w, att, center), [dfn] + _army_mates(w, dfn, center)
     for q in list(w.parties.values()):
         if not q.alive or q.inside or q in A or q in D or q.mode == "flee":
@@ -804,10 +806,23 @@ def battle_setup(w: World, att: Party, dfn: Party) -> dict:
     lead_mine = next((p for p in mine if p.kind == "player"), mine[0])
     lead_theirs = next((p for p in theirs if p.hero), theirs[0])
     h = w.hour % 24
-    return {"terrain": BIOME_FIELD.get(TERRAIN[biome][0], "plains"), "seed": w.hour * 7 + len(w.events),
-            "night": not (B.vision.night_end <= h < B.vision.night_start), "player_side": 0,
-            "place": _place_name(w, pos), "pos": pos, "player_attacks": player_att,
-            "sides": [side(mine, lead_mine), side(theirs, lead_theirs)]}
+    out = {"terrain": BIOME_FIELD.get(TERRAIN[biome][0], "plains"), "seed": w.hour * 7 + len(w.events),
+           "night": not (B.vision.night_end <= h < B.vision.night_start), "player_side": 0,
+           "place": _place_name(w, pos), "pos": pos, "player_attacks": player_att,
+           "sides": [side(mine, lead_mine), side(theirs, lead_theirs)]}
+    if any(p.kind == "player" and p.memo.get("boat") for p in A + D):
+        # 江上接舷: the fight is on the water, your hired boat against the raiders' skiffs lashed alongside
+        foes = sum(_side_troops(theirs).values())
+        from .boats import ways
+        ww = ways(w)
+        j, _ = ww.nearest(pos)
+        out["river"] = {"skiffs": max(1, min(3, 1 + foes // 12)),
+                        "name": ww.river_name(j) if j is not None else ""}
+        out["dismounted"] = True
+        out["battle_size"] = 64        # what the decks hold at once; the rest come up as the fight thins
+        if out["river"]["name"]:
+            out["place"] = out["river"]["name"] + "上"
+    return out
 
 
 # ------------------------------------------------------------------ 3D siege assault (登城)

@@ -40,9 +40,11 @@ CULTURES = {c: {"name": v["name"], "bonus": dict(v.get("bonus", {})), "home": {C
 TROOPS: dict[str, dict] = {}
 
 
-def _troop(tid, name, culture, tier, cls, upgrades=()):
+def _troop(tid, name, culture, tier, cls, upgrades=(), slot=""):
     TROOPS[tid] = {"id": tid, "name": name, "culture": culture, "tier": tier, "cls": cls,
                    "upgrades": list(upgrades)}
+    if slot:
+        TROOPS[tid]["slot"] = slot            # its place in the culture's tree (inf2…cav4): the battle kit goes by it
 
 
 for _c, _v in _U["cultures"].items():
@@ -56,6 +58,14 @@ for _c, _v in _U["cultures"].items():
     _troop(f"{_c}_arc4", _arc[2], _c, 4, "arc")
     _troop(f"{_c}_cav3", _cav[0], _c, 3, "cav", [f"{_c}_cav4"])
     _troop(f"{_c}_cav4", _cav[1], _c, 4, "cav")
+    # a culture may reshape the tree (units.toml): other upgrade paths (tree) and classes (cls), e.g. the
+    # steppe's herdsmen go straight to horse, and its "archers" are horse archers (cavalry)
+    for _slot, _ups in _v.get("tree", {}).items():
+        TROOPS[f"{_c}_{_slot}"]["upgrades"] = [f"{_c}_{u}" for u in _ups]
+    for _slot, _cls in _v.get("cls", {}).items():
+        TROOPS[f"{_c}_{_slot}"]["cls"] = _cls
+    for _slot in ("t1", "inf2", "inf3", "inf4", "arc2", "arc3", "arc4", "cav3", "cav4"):
+        TROOPS[f"{_c}_{_slot}"]["slot"] = _slot
 for _tid, _v in _U.get("troops", {}).items():
     _troop(_tid, _v["name"], _v["culture"], int(_v["tier"]), _v["cls"], _v.get("upgrades", []))
 
