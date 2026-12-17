@@ -1393,6 +1393,8 @@ func melee_hit(att: Agent, tgt: Agent, point: Vector3, part: String, thrust: boo
 				else ("shield_blunt" if str(w.get("dtype", "")) == "blunt" else "shield_cut"))
 			tgt.damage_shield(float(w.get("thrust" if thrust else "damage", 20)) * att.damage_mult() * rules.num(C, key, 1.0))
 		if att == player or tgt == player:
+			if ctrl and player.is_player:
+				ctrl.jolt(0.38 if att == player else 0.26)
 			message("格挡！" if tgt == player else "被挡住了", Color("cfd6dc"))
 		return
 	var raw := float(w.get("thrust" if thrust else "damage", 20))
@@ -1513,6 +1515,8 @@ func _apply(att: Agent, tgt: Agent, raw: float, dtype: String, part: String, poi
 	_effect(point, Color("a01a12"), 4 + int(dmg / 8))
 	if att == player:
 		hud_hit(int(dmg), early)
+		if ctrl and att.is_player and att.state == Agent.STRIKE:
+			ctrl.jolt(0.15 if early else clampf(0.23 + dmg * 0.009, 0.23, 0.65))
 	if was_alive and not tgt.alive():
 		_feed(att, tgt)
 	elif tgt == player and hud and hud.has_method("hurt"):

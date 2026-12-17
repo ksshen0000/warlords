@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from copy import copy
 
 from .model import Party, World, party_speed
 from .terrain import NC
@@ -158,7 +159,37 @@ def ferry_hours(p: Party) -> float:
     return min(float(m.ferry_max_hours), float(m.ferry_base_hours) + load / float(m.ferry_men_per_hour))
 
 
-def move(w: World, p: Party, hours: float = 1.0) -> None:
+def march_plan(w: World, p: Party | None) -> list:
+    """Time-stamped ground positions for the unspent part of this campaign hour."""
+    if not p or not p.target or p.inside or p.memo.get("boat") or w.player.get("pending"):
+        return []
+    spent = p.memo.get("march_spent", 0.0)
+    # Run the same terrain, path and ferry rules without moving the live party,
+    # consuming its path, or announcing a ferry before the player reaches it.
+    preview = copy(p)
+    preview.pos = list(p.pos)
+    preview.memo = p.memo.copy()
+    if "path" in preview.memo:
+        preview.memo["path"] = list(preview.memo["path"])
+    scene = copy(w)
+    scene.events = []
+    trace = [[spent, *p.pos]]
+    move(scene, preview, 1.0 - spent, trace)
+    if trace[-1][0] < 1.0:
+        trace.append([1.0, *preview.pos])
+    return trace
+
+
+def advance_to_turn(w: World, p: Party, phase: float) -> None:
+    """Spend only elapsed movement time. Successive orders share the same hour."""
+    spent = p.memo.get("march_spent", 0.0)
+    if not p.target or p.inside or p.memo.get("boat") or not spent < phase <= 1.0:
+        return
+    move(w, p, phase - spent)
+    p.memo["march_spent"] = phase
+
+
+def move(w: World, p: Party, hours: float = 1.0, trace: list | None = None) -> None:
     if p.memo.get("boat"):
         from .boats import sail
         sail(w, p, hours)                      # afloat: down (or up) the river, not over the land
@@ -222,6 +253,8 @@ def move(w: World, p: Party, hours: float = 1.0) -> None:
             use = min(left, need)
             left -= use
             need -= use
+            if trace is not None:
+                trace.append([1.0 - left, *p.pos])
             if need > 1e-4:
                 p.memo["ferry_wait"] = need
                 break
@@ -235,6 +268,8 @@ def move(w: World, p: Party, hours: float = 1.0) -> None:
                 p.memo.pop("ferried", None)     # well clear of that landing (not just wandering along the bank)
         p.pos[0], p.pos[1] = nx, ny
         left -= step / sp
+        if trace is not None:
+            trace.append([1.0 - left, *p.pos])
 
 
 def flee_from(w: World, p: Party, threat_pos, safe_place: str | None) -> None:

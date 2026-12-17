@@ -4,7 +4,7 @@ extends Node
 ##     up = overhead, left / right = side swing, down = thrust
 ##   LMB hold = ready the attack (or draw the bow), release = strike / shoot
 ##   RMB hold = block (direction = mouse movement, like the attack; shields block every direction)
-##   WASD move (on horseback: W/S speed up / slow down, A/D turn) · Shift walk · wheel switch weapon
+##   WASD move (on horseback: W/S speed up / slow down, A/D turn) · Alt walk · Shift zoom · wheel switch weapon
 ##   1 infantry 2 archers 3 cavalry 0 everyone · F1 hold F2 follow F3 charge F4 stand ground F5 retreat
 ##   F6 advance F7 fall back F8 closer F9 spread · Backspace overview · Tab leave / let the troops finish · Esc release mouse
 
@@ -12,6 +12,7 @@ var battle: Battle
 var cam: Camera3D
 var yaw := 0.0
 var pitch := -0.18
+var _orbit := Vector2.ZERO
 var dist := 3.6
 var first_person := false
 var hold_still := false       # a conversation in the town walk: no walking, no mouse look, free cursor
@@ -20,25 +21,26 @@ var last_dir := Agent.Dir.RIGHT
 var selected: Array = ["inf", "arc", "cav"]
 var sens := 0.0028
 var auto_block := false
+const ATTACK_BUFFER := 0.18
+var _queued_attack := 0.0
+var _guard_dir := Agent.Dir.RIGHT
 var _lmb := false
 var _rmb := false
 var _spectate: Agent = null
 var _down_handled := false
 var _moves: Array = []            # [msec, relative] of the last mouse motions: the flick before a click
-const FLICK_MS := 150             # how far back the flick that picks the swing is looked for
+const FLICK_MS := 115             # how far back the flick that picks the swing is looked for
 const VERTICAL_WEIGHT := 1.7      # looking about is mostly sideways: an up / down flick counts for more
 
 
-## The mouse flick just before the click (Warband): the sum of the last FLICK_MS of motion.
+## The mouse flick just before the click (Warband): weighted toward the end of the last FLICK_MS of motion.
 func _flick() -> Vector2:
 	var now := Time.get_ticks_msec()
 	var v := Vector2.ZERO
-	var keep: Array = []
+	_trim_moves(now)
 	for m in _moves:
-		if now - int(m[0]) <= FLICK_MS:
-			v += m[1]
-			keep.append(m)
-	_moves = keep
+		var age := float(now - int(m[0])) / FLICK_MS
+		v += m[1] * (1.0 - age * 0.8)
 	return Vector2(v.x, v.y * VERTICAL_WEIGHT)
 
 
@@ -57,14 +59,70 @@ func setup(b: Battle) -> void:
 	_place_camera(0.0)
 
 
+func _trim_moves(now: int) -> void:
+	while not _moves.is_empty() and now - int(_moves[0][0]) > FLICK_MS:
+		_moves.pop_front()
+
+
+func _free_look() -> bool:
+	return not battle.peaceful and Input.is_key_pressed(KEY_QUOTELEFT) and not _lmb and not _rmb
+
+
+func _reset_buttons() -> void:
+	_orbit = Vector2.ZERO
+	_queued_attack = 0.0
+	_lmb = false
+	_rmb = false
+	_moves.clear()
+	mdir = Vector2.ZERO
+	if battle and battle.player and battle.player.is_player:
+		battle.player.stop_block()
+		if battle.player.state in [Agent.READY, Agent.AIM]:
+			battle.player._set_state(Agent.IDLE, 0.0)
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_APPLICATION_FOCUS_OUT:
+		_reset_buttons()
+
+
+func _press_attack(p: Agent) -> void:
+	_queued_attack = 0.0
+	if p.switch_t > 0.0 or p.using_ranged:
+		return
+	if p.state in [Agent.RECOVER, Agent.STUN]:
+		_queued_attack = ATTACK_BUFFER
+		return
+	if p.state not in [Agent.IDLE, Agent.BLOCK]:
+		return
+	p.start_attack(last_dir)
+	p.tilt_target = null
+	p.swing_tilt = swing_tilt_for(p)
+	p.swing_yaw = swing_yaw_for(p)
+	if not _lmb:
+		p.release_attack()
+
+
+func _drive_buttons(p: Agent, dt: float) -> void:
+	if p.switch_t > 0.0 or p.using_ranged or p.state == Agent.DOWN:
+		_queued_attack = 0.0
+		return
+	if _queued_attack > 0.0:
+		if p.state == Agent.IDLE:
+			_press_attack(p)
+		else:
+			_queued_attack = maxf(0.0, _queued_attack - dt)
+	if _rmb and p.state == Agent.IDLE:
+		p.start_block(_block_dir(p) if auto_block else _guard_dir)
+
+
 func _unhandled_input(e: InputEvent) -> void:
 	if battle == null or hold_still:
 		return
 	if battle.phase_pending:
 		if e is InputEventKey and e.pressed and not e.echo:
 			if e.keycode in [KEY_ENTER, KEY_KP_ENTER]:
-				_lmb = false
-				_rmb = false
+				_reset_buttons()
 				battle.continue_phase()
 				if battle.player and battle.player.is_player:
 					yaw = battle.player.heading
@@ -74,10 +132,19 @@ func _unhandled_input(e: InputEvent) -> void:
 		return
 	if e is InputEventMouseMotion and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
 		var r: Vector2 = e.relative
-		yaw -= r.x * sens
-		pitch = clampf(pitch - r.y * sens, -1.2, 0.9)
+		var turn := r * sens * tan(deg_to_rad(cam.fov * 0.5)) / tan(deg_to_rad(35.0))
+		if _free_look():
+			_orbit.x = wrapf(_orbit.x - turn.x, -PI, PI)
+			_orbit.y = clampf(_orbit.y - turn.y, -1.2 - pitch, 0.9 - pitch)
+			_moves.clear()
+			mdir = Vector2.ZERO
+			return
+		yaw -= turn.x
+		pitch = clampf(pitch - turn.y, -1.2, 0.9)
 		mdir += r
-		_moves.append([Time.get_ticks_msec(), r])
+		var now := Time.get_ticks_msec()
+		_trim_moves(now)
+		_moves.append([now, r])
 	if e is InputEventMouseButton:
 		var mb := e as InputEventMouseButton
 		if Input.mouse_mode != Input.MOUSE_MODE_CAPTURED:
@@ -87,6 +154,9 @@ func _unhandled_input(e: InputEvent) -> void:
 		var p := battle.player
 		if battle.peaceful:
 			return
+		if mb.pressed and mb.button_index in [MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT] and not _orbit.is_zero_approx():
+			_orbit = Vector2.ZERO
+			_place_camera(0.0)
 		if mb.button_index == MOUSE_BUTTON_LEFT:
 			_lmb = mb.pressed
 			if p and p.alive() and p.is_player:
@@ -95,10 +165,7 @@ func _unhandled_input(e: InputEvent) -> void:
 						p.begin_aim()
 					else:
 						last_dir = _attack_dir()
-						p.start_attack(last_dir)
-						p.tilt_target = null
-						p.swing_tilt = swing_tilt_for(p)
-						p.swing_yaw = swing_yaw_for(p)
+						_press_attack(p)
 				else:
 					if p.state == Agent.AIM:
 						p.aim_point = _aim_point()
@@ -109,16 +176,20 @@ func _unhandled_input(e: InputEvent) -> void:
 			_rmb = mb.pressed
 			if p and p.alive() and p.is_player:
 				if mb.pressed:
-					p.start_block(_block_dir(p))
+					_queued_attack = 0.0
+					_guard_dir = _block_dir(p)
+					p.start_block(_guard_dir)
 				else:
 					p.stop_block()
 		elif mb.pressed and mb.button_index in [MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN]:
 			if p and p.alive() and p.is_player:
+				_queued_attack = 0.0
 				p.switch_weapon(1 if mb.button_index == MOUSE_BUTTON_WHEEL_DOWN else -1)
 	if e is InputEventKey and e.pressed and not e.echo:
 		var k := (e as InputEventKey).keycode
 		match k:
 			KEY_ESCAPE:
+				_reset_buttons()
 				Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 			KEY_TAB:
 				if battle.over:
@@ -130,7 +201,7 @@ func _unhandled_input(e: InputEvent) -> void:
 			KEY_1: _select(["inf"], e.shift_pressed)
 			KEY_2: _select(["arc"], e.shift_pressed)
 			KEY_3: _select(["cav"], e.shift_pressed)
-			KEY_0, KEY_QUOTELEFT: _select(["inf", "arc", "cav"] + _custom_groups())
+			KEY_0: _select(["inf", "arc", "cav"] + _custom_groups())
 			KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9:
 				var g := "g%d" % (e.keycode - KEY_0)
 				if e.ctrl_pressed:
@@ -338,6 +409,8 @@ func drive(p: Agent, dt: float) -> void:
 	if hold_still:
 		p.intent_move = Vector3.ZERO
 		return
+	if not battle.peaceful:
+		_drive_buttons(p, dt)
 	mdir = mdir * pow(0.0005, dt)
 	var mv := Vector3.ZERO
 	var fwd := Vector3(-sin(yaw), 0, -cos(yaw))
@@ -350,7 +423,7 @@ func drive(p: Agent, dt: float) -> void:
 		mv += rgt
 	if Input.is_key_pressed(KEY_A):
 		mv -= rgt
-	p.intent_run = not Input.is_key_pressed(KEY_SHIFT)
+	p.intent_run = not Input.is_key_pressed(KEY_SHIFT if battle.peaceful else KEY_ALT)
 	if p.mounted:
 		p.steer_direct = true
 		p.intent_throttle = (1.0 if Input.is_key_pressed(KEY_W) else 0.0) - (1.0 if Input.is_key_pressed(KEY_S) else 0.0)
@@ -365,7 +438,8 @@ func drive(p: Agent, dt: float) -> void:
 	if p.state == Agent.AIM or (p.using_ranged and _lmb):
 		p.aim_point = _aim_point()
 	if _rmb and p.state == Agent.BLOCK and mdir.length() > 6.0:
-		p.block_dir = _block_dir(p)
+		_guard_dir = _block_dir(p)
+		p.block_dir = _guard_dir
 
 
 func _process(dt: float) -> void:
@@ -420,27 +494,37 @@ func _place_camera(dt: float) -> void:
 		yaw = lerp_angle(yaw, focus.heading, clampf(dt * 1.5, 0.0, 1.0))
 	var d := dist + (1.6 if focus.mounted else 0.0)
 	var pivot := focus.global_position + Vector3(0, 1.6 + (Agent.RIDER_LIFT if focus.mounted else 0.0), 0)
-	var look := Vector3(-sin(yaw) * cos(pitch), sin(pitch), -cos(yaw) * cos(pitch))
-	var side := Vector3(cos(yaw), 0, -sin(yaw)) * 0.45
+	var zoomed := not battle.peaceful and Input.is_key_pressed(KEY_SHIFT) and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED
+	cam.fov = lerpf(cam.fov, 37.0 if zoomed else 70.0, 1.0 - exp(-18.0 * dt))
+	if not _free_look():
+		_orbit *= exp(-24.0 * dt)
+	var az := yaw + _orbit.x
+	var el := clampf(pitch + _orbit.y, -1.2, 0.9)
+	var look := Vector3(-sin(az) * cos(el), sin(el), -cos(az) * cos(el))
+	var side := Vector3(cos(az), 0, -sin(az)) * 0.45
 	var want := pivot - look * d + side
 	if eyes:
 		want = pivot + Vector3(0, 0.04, 0)
 	var g := battle.field.height_at(want.x, want.z) + 0.4
 	if want.y < g:
 		want.y = g
-	cam.global_position = want if eyes or dt == 0.0 else cam.global_position.lerp(want, clampf(dt * 18.0, 0.0, 1.0))
+	cam.global_position = want if eyes or dt == 0.0 else cam.global_position.lerp(want, 1.0 - exp(-26.0 * dt))
 	cam.look_at(cam.global_position + look, Vector3.UP)
 	if shake > 0.001:
-		# a jolt when you are hit (decays fast)
-		cam.global_position += Vector3(randf_range(-1, 1), randf_range(-1, 1), randf_range(-1, 1)) * shake * 0.08
-		cam.rotate_object_local(Vector3.FORWARD, randf_range(-1, 1) * shake * 0.03)
-		shake = maxf(0.0, shake - dt * 3.5)
+		# Apply recoil after following the target, without feeding it into the next frame.
+		var pulse := shake * sin(_impact_age * 65.0)
+		cam.rotate_object_local(Vector3.RIGHT, pulse * 0.024)
+		cam.rotate_object_local(Vector3.FORWARD, pulse * 0.016)
+		_impact_age += dt
+		shake *= exp(-16.0 * dt)
 	if battle.has_method("adjust_camera"):
 		battle.adjust_camera(cam, dt)          # the town walk: keep the camera inside rooms, frame a conversation
 
 
+var _impact_age := 0.0
 var shake := 0.0
 
 
 func jolt(amount: float) -> void:
+	_impact_age = 0.0
 	shake = clampf(maxf(shake, amount), 0.0, 1.0)

@@ -657,6 +657,37 @@ def t_long_runs():
 
 
 # ================================================================== HTTP, as the client talks to it
+def t_mid_hour_turn():
+    from warlords import movement as M
+
+    g, w = new_game()
+    p = me(w)
+    p.pos = [1190., 875.]
+    start = list(p.pos)
+    hour = w.hour
+    P.move(w, {"kind": "point", "pos": [1230., 875.]})
+    plan = M.march_plan(w, p)
+    check("预演不改变位置", p.pos == start and plan[-1][1] > start[0])
+    x = (start[0] + plan[-1][1]) / 2
+    P.move(w, {"kind": "point", "pos": [1165., 875.], "march_hour": hour, "march_phase": .5})
+    check("掉头从已走到的位置开始", abs(p.pos[0] - x) < .001 and w.hour == hour, p.pos)
+    back = M.march_plan(w, p)
+    check("剩余半小时反向移动", back[0][0] == .5 and back[-1][1] < x)
+    P.move(w, {"kind": "point", "pos": [x, 900.], "march_hour": hour, "march_phase": .5})
+    check("连点不增加路程", abs(p.pos[0] - x) < .001 and p.memo["march_spent"] == .5)
+    turn = M.march_plan(w, p)
+    g.sim.step()
+    check("整点只结算剩余时间", dist(p.pos, turn[-1][1:]) < .001 and "march_spent" not in p.memo, p.pos)
+    end = list(p.pos)
+    P.move(w, {"kind": "point", "pos": [1190., 850.], "march_hour": hour, "march_phase": .9})
+    check("上一小时的迟到指令不额外移动", p.pos == end)
+    P.move(w, {"kind": "stop", "march_hour": w.hour, "march_phase": .4})
+    stopped = list(p.pos)
+    check("行军途中停下", p.target is None and stopped != end and p.memo["march_spent"] == .4)
+    g.sim.step()
+    check("停止后原地等待", p.pos == stopped)
+
+
 def t_http():
     g = Game(3, 0, "none", None)
     srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(g))
@@ -681,6 +712,10 @@ def t_http():
         post("/player/act", {"action": "leave"})
         w = g.world
         s = towns(w)[0]
+        for dest in ([1192, 874], [1601, 890], [1100, 805]):
+            ack = post("/player/move", {"kind": "point", "pos": dest, "compact": True})
+            check("改道只返回玩家数据", "state" not in ack and ack.get("party") == get("/state")["state"]["parties"]["player"])
+            check("改道不推进时间", ack.get("hour") == st["state"]["hour"])
         st = post("/player/move", {"kind": "place", "id": s.id})
         for _ in range(200):
             if (st["player"].get("menu") or {}).get("type") == "settlement":

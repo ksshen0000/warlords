@@ -219,8 +219,10 @@ func _draw() -> void:
 		canvas.draw_colored_polygon(PackedVector2Array([tip + v * 2.0, base + perp * 1.25 - v, base - perp * 1.25 - v]),
 			Color(RETICLE_SHADOW, col.a * 0.82))
 		canvas.draw_colored_polygon(PackedVector2Array([tip, base + perp, base - perp]), col)
-		if p.state == Agent.READY and p.state_t >= p.ready_time():
-			canvas.draw_arc(c, 40, 0, TAU, 32, Color(GOLD, 0.6), 2.0, true)
+		if p.state == Agent.READY:
+			var progress := clampf(p.state_t / p.ready_time(), 0.0, 1.0)
+			canvas.draw_arc(c, 40, 0, TAU, 48, RETICLE_SHADOW, 3.0, true)
+			canvas.draw_arc(c, 40, -PI / 2, TAU * progress - PI / 2, 48, CREAM if progress >= 1.0 else GOLD, 2.0, true)
 	if not p.mounted and str(p.weapon().get("kind", "")) == "polearm" and not p.using_ranged:
 		_t(c + Vector2(0, 62), "顶枪中！" if p.braced else "按住 B 顶枪", 16, GOLD if p.braced else Color(1, 1, 1, 0.45), true)
 	if p.mounted and str(p.weapon().get("kind", "")) == "lance" and not p.using_ranged:
@@ -235,8 +237,15 @@ func _draw() -> void:
 			cc = Color("e0b070")
 		_t(c + Vector2(0, 62), txt, 16, cc, true)
 	if _marker > 0.0:
+		var flash := smoothstep(0.39, 0.6, _marker)
+		if flash > 0.0:
+			for i in 4:
+				var v := Vector2.from_angle(PI * 0.25 + i * PI * 0.5)
+				var a := c + v * (13.0 - flash * 6.0)
+				canvas.draw_line(a, a + v * 9.0, Color(RETICLE_SHADOW, flash), 4.0, true)
+				canvas.draw_line(a, a + v * 9.0, Color(CREAM, flash), 2.0, true)
 		_t(c + Vector2(0, -46), _marker_txt, 16, Color(1, 0.85, 0.5, _marker / 0.6), true)
-	_t(Vector2(c.x, vs.y - 14), "甩动鼠标定方向+左键 攻击（往哪看就往哪砍）· 右键 格挡 · X 端枪 · 1/2/3/0 选兵 F1-F9 下令 · Tab 撤离 · Esc 释放鼠标", 13, Color(1, 1, 1, 0.5), true)
+	_t(Vector2(c.x, vs.y - 14), "甩鼠标定向 · 左键蓄力松开出手 · 右键格挡/取消 · Shift 拉近 · ~ 环视 · X 端枪 · 1/2/3/0 选兵 F1-F9 下令 · Tab 撤离 · Esc 释放鼠标", 13, Color(1, 1, 1, 0.5), true)
 
 
 func show_result(r: Dictionary) -> void:

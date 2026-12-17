@@ -14,6 +14,7 @@ var _kind := ""
 var _queue: Array = []   # [kind, path, method, body]
 var prof := {}           # --prof: timing of the last request (ms): net, parse
 var _sent_at := 0
+var _decoder := Thread.new()
 
 
 func _ready() -> void:
@@ -31,7 +32,9 @@ func _ready() -> void:
 	_map_http.request_completed.connect(_on_map_done)
 
 
-func get_map() -> void:
+func get_map(replace := false) -> void:
+	if not replace and _map_http.get_http_client_status() != HTTPClient.STATUS_DISCONNECTED:
+		return
 	_map_http.cancel_request()
 	_map_http.request(base_url + "/map")
 
@@ -44,7 +47,7 @@ func step(hours: int) -> bool:
 	# time steps are dropped (not queued) while anything else is in flight
 	if busy or not _queue.is_empty():
 		return false
-	_enqueue("step", "/step", HTTPClient.METHOD_POST, {"hours": hours})
+	_enqueue("step", "/step", HTTPClient.METHOD_POST, {"hours": hours, "march": true})
 	return true
 
 
@@ -74,7 +77,17 @@ func load_game(slot: String) -> void:
 
 
 func move(target: Dictionary) -> void:
-	_enqueue("move", "/player/move", HTTPClient.METHOD_POST, target)
+	# Only the latest destination matters until a move is sent. Never skip
+	# across a save, menu action or another command with side effects.
+	if not _queue.is_empty() and _queue.back()[0] == "move":
+		_queue.pop_back()
+	var body := target.duplicate()
+	body["compact"] = true
+	_enqueue("move", "/player/move", HTTPClient.METHOD_POST, body)
+
+
+func move_pending() -> bool:
+	return (busy and _kind == "move") or _queue.any(func(job): return job[0] == "move")
 
 
 func act(action: String, data: Dictionary = {}) -> void:
@@ -130,14 +143,41 @@ func _parse(result: int, code: int, body: PackedByteArray, kind: String) -> Vari
 	return data
 
 
+# Keep requests serial until the decoded snapshot reaches the main thread.
+# The worker only touches its byte buffer and the new JSON value.
+static func _decode(body: PackedByteArray, started: int) -> Array:
+	var data = JSON.parse_string(body.get_string_from_utf8())
+	return [data, started, Time.get_ticks_usec(), body.size()]
+
+
 func _on_done(result: int, code: int, _headers: PackedStringArray, body: PackedByteArray) -> void:
-	busy = false
-	var kind := _kind
 	var t0 := Time.get_ticks_usec()
-	var data = _parse(result, code, body, kind)
-	prof = {"net": (t0 - _sent_at) / 1000.0, "parse": (Time.get_ticks_usec() - t0) / 1000.0, "bytes": body.size()}
+	if result == HTTPRequest.RESULT_SUCCESS and code == 200 and body.size() >= 65536:
+		if _decoder.start(_decode.bind(body, t0)) == OK:
+			return
+	var data = _parse(result, code, body, _kind)
+	_finish(data, t0, Time.get_ticks_usec(), body.size())
+
+
+func _process(_delta: float) -> void:
+	if _decoder.is_started() and not _decoder.is_alive():
+		var decoded: Array = _decoder.wait_to_finish()
+		if not decoded[0] is Dictionary:
+			failed.emit.call_deferred(_kind, "服务器响应格式错误")
+			decoded[0] = null
+		_finish(decoded[0], decoded[1], decoded[2], decoded[3])
+
+
+func _exit_tree() -> void:
+	if _decoder.is_started():
+		_decoder.wait_to_finish()
+
+
+func _finish(data: Variant, started: int, ended: int, bytes: int) -> void:
+	busy = false
+	prof = {"net": (started - _sent_at) / 1000.0, "parse": (ended - started) / 1000.0, "bytes": bytes}
 	if data != null:
-		response.emit.call_deferred(kind, data)
+		response.emit.call_deferred(_kind, data)
 	_pump.call_deferred()
 
 

@@ -25,7 +25,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import player, rules
+from . import movement, player, rules
 from . import save as SV
 from .ai import AIRouter
 from .brains import make_llm
@@ -193,8 +193,18 @@ def make_handler(game: Game):
                         return self._send(500, {"error": f"规则文档有误：{e}"})
                 else:
                     return self._send(404, {"error": "not found"})
+                # A normal march changes only the player. Keep the full protocol for
+                # menus, concurrent AI decisions, errors and older clients.
+                if (url.path == "/player/move" and data.get("compact") is True
+                        and result.get("ok") and not w.player.get("pending") and not game.ai.jobs):
+                    return self._send(200, {"seed": w.seed, "hour": w.hour, "result": result,
+                                            "party": w.party_dict(player.party(w)), "player": player.view(w),
+                                            "march": movement.march_plan(w, player.party(w)),
+                                            "events": w.events[start:]})
                 game.ai.poll()
                 snap = game.snapshot()
+                if data.get("march") is True or (url.path == "/player/move" and data.get("compact")):
+                    snap["march"] = movement.march_plan(w, player.party(w))
                 snap["events"] = w.events[start:]
                 if result is not None:
                     snap["result"] = result

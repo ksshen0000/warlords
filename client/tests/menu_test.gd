@@ -28,12 +28,15 @@ func run() -> void:
 	m.open(settlement)
 	await process_frame
 	assert(m.visible and m.buttons.get_child_count() == 5)
-	(m.buttons.get_child(2) as Button).pressed.emit()
+	m.choose(3)
+	assert(fired.is_empty())
+	m.choose(2)
 	assert(fired[-1][0] == "talk" and fired[-1][1].hero == "weixi")
-	m.trading = true
-	m.open(settlement)
+	m.choose(1)
 	await process_frame
 	assert(m.trade_box.visible and m.trade_grid.get_child_count() == 7 * 3)
+	m.choose(0)
+	assert(not m.trading and not m.trade_box.visible)
 	var encounter := {"type": "encounter", "party": "bd3", "initiator": "them", "title": "山贼",
 		"text": "【对方截住了你！】", "options": [{"id": "fight", "label": "迎战", "enabled": true, "hint": ""},
 			{"id": "flee", "label": "设法脱身", "enabled": true, "hint": ""}]}
@@ -56,7 +59,7 @@ func run() -> void:
 	m.open(create)
 	await process_frame
 	assert(m.buttons.get_child_count() == 4)   # two buttons + two description labels
-	(m.buttons.get_child(2) as Button).pressed.emit()
+	m.choose(1)
 	assert(fired[-1][0] == "origin" and fired[-1][1].choice == "rou")
 	m.open({"type": "notice", "title": "重获自由", "text": "你逃了出来", "options": [{"id": "ok", "label": "继续", "enabled": true, "hint": ""}]})
 	await process_frame

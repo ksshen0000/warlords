@@ -1,23 +1,19 @@
 extends Control
-## Campaign map: shader terrain + overlay (rivers, roads, settlements, parties, effects).
-## Camera: wheel = zoom at cursor, right/middle drag = pan, WASD/arrows = pan.
+## 3D campaign viewport and screen-space labels, selection and tooltips.
+## Right drag pans, middle drag orbits, wheel zooms toward the cursor.
 
 signal selection_changed(kind: String, id: String)
 signal map_clicked(world_pos: Vector2, kind: String, id: String, shift: bool)
 
-const TerrainShader := preload("res://scripts/terrain.gdshader")
+const World := preload("res://scripts/campaign_world.gd")
 const CREAM := Color("efe6d2")
 const MUTED := Color("aab4ae")
 const GOLD := Color("f2c75c")
 const RED := Color("e5534b")
 const OUTLINE := Color(0.05, 0.06, 0.07, 0.9)
-const ROAD := Color(0.47, 0.36, 0.22, 0.85)
-const TRACK := Color(0.47, 0.38, 0.26, 0.5)
 const BANDIT_COL := Color("3b2626")
 const HUNTER_COL := Color("d9b44a")
 const MERC_COL := Color("9b6bd6")
-const BANDIT_SHIRT := Color("6e3b2e")
-const HORSE_COLS := [Color("7a4f2e"), Color("5a3b24"), Color("9c7a55"), Color("3a3330"), Color("b9b2a4"), Color("8c6239")]
 const SIEGE_DAYS_NOTE := "攻城器械"
 const KIND_NAMES := {"town": "城", "castle": "关塞", "village": "村落", "hideout": "匪巢"}
 
@@ -28,13 +24,17 @@ var rivers: Array = []
 var roads: Array = []
 var fords: Array = []        # ferry crossings over the great river
 var terrain_rect: TextureRect
+var world: World
+var _center := Vector2.ZERO
+var _yaw := 0.0
+var _pitch_offset := 0.0
+var _orbit := false
 var zoom := 1.0
 const MAX_ZOOM := 16.0       # closest zoom, in close_zoom() units
 ## Screen mapping only (game distances unchanged): how big the land is drawn next to the icons. At every
 ## "close" zoom (following your party, F, the default views) the terrain is MAP_SCALE times larger while
 ## settlements and parties keep their pixel size — more room around them. The whole-map view is unaffected.
 const MAP_SCALE := 2.0
-var offset := Vector2.ZERO
 var fit_zoom := 1.0
 var sel_kind := ""
 var sel_id := ""
@@ -45,6 +45,8 @@ var speeches := {}
 var status_text := ""
 var hint := ""
 var show_territory := true
+var _follow_last := Vector2.INF
+var _follow_party := ""
 var follow_id := ""          # party the camera keeps centred (the player while travelling)
 var player_id := "player"
 
@@ -52,6 +54,12 @@ var _prev := {}
 var _cur := {}
 var _anim := 1.0
 var _anim_dur := 0.3
+var _pending_target := Vector2.INF
+var _marker_age := 1.0
+var _march := []
+var march_phase := 0.0
+var _march_pos := Vector2.ZERO
+var _march_moving := false
 var _time := 0.0
 var _drag := false
 var _hits: Array = []
@@ -59,7 +67,7 @@ var _mouse := Vector2.ZERO
 var settings: Node = null   # settings.gd: edge scrolling
 var covered := false        # a full-screen window is over the map (main.gd): don't scroll it behind the player's back
 var time_flowing := false   # set by main: legs/hooves animate only while game time passes
-var _facing := {}           # party id -> +1 (east) / -1 (west)
+var _facing := {}           # Last travelled heading in the XZ plane.
 var _show_names := false    # hold Alt: show every party's name (Bannerlord)
 var _has_map := false
 var _parked := {}           # party id -> settlement id: inside the walls / camped at the gate (hidden, listed on hover)
@@ -80,18 +88,13 @@ func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_STOP
 	clip_contents = true
 	focus_mode = Control.FOCUS_CLICK
-	# open sea beyond the map edge, so any window aspect ratio shows ocean instead of black bars
-	var sea := ColorRect.new()
-	sea.color = Color8(21, 47, 62)
-	sea.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	sea.show_behind_parent = true
-	sea.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	add_child(sea)
 	terrain_rect = TextureRect.new()
 	terrain_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	terrain_rect.stretch_mode = TextureRect.STRETCH_SCALE
 	terrain_rect.show_behind_parent = true
 	add_child(terrain_rect)
+	terrain_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	terrain_rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	resized.connect(_on_resized)
 
 
@@ -103,20 +106,79 @@ func set_map(m: Dictionary) -> void:
 	var gh := int(g[1])
 	var himg := Image.create_from_data(gw, gh, false, Image.FORMAT_R8, Marshalls.base64_to_raw(m.heights))
 	var bimg := Image.create_from_data(gw, gh, false, Image.FORMAT_R8, Marshalls.base64_to_raw(m.biomes))
-	var htex := ImageTexture.create_from_image(himg)
-	var mat := ShaderMaterial.new()
-	mat.shader = TerrainShader
-	mat.set_shader_parameter("heights", htex)
-	mat.set_shader_parameter("biomes", ImageTexture.create_from_image(bimg))
-	mat.set_shader_parameter("grid", Vector2(gw, gh))
-	terrain_rect.texture = htex
-	terrain_rect.material = mat
+	if world:
+		world.queue_free()
 	rivers = m.rivers
-	_paint_rivers(mat)
 	fords = m.get("fords", [])
 	roads = m.roads
+	_paint_rivers()
+	world = World.new()
+	add_child(world)
+	world.build(world_size, himg, bimg, _river_vp.get_texture(), rivers, roads)
+	terrain_rect.texture = world.get_texture()
 	_has_map = true
 	fit()
+
+
+func preview_move(target: Vector2) -> void:
+	_pending_target = target
+	# Stop the old segment immediately while the new ground path is in flight.
+	_march_moving = false
+	_marker_age = 0.0
+	queue_redraw()
+
+
+func clear_preview() -> void:
+	_pending_target = Vector2.INF
+
+
+func march_order(target: Dictionary) -> Dictionary:
+	if not _march.is_empty():
+		target["march_phase"] = march_phase
+		target["march_hour"] = state.hour
+	return target
+
+
+func confirm_move(party: Dictionary, plan: Array) -> void:
+	state.parties[player_id] = party
+	var pos := Vector2(party.pos[0], party.pos[1])
+	_cur[player_id] = pos
+	_prev[player_id] = pos
+	set_march(plan)
+
+
+func set_march(plan: Array) -> void:
+	_march = plan
+	_march_moving = false
+	march_phase = 0.0
+	if not plan.is_empty():
+		var start: Array = plan[0]
+		march_phase = start[0]
+		_march_pos = Vector2(start[1], start[2])
+
+
+func has_march() -> bool:
+	return not _march.is_empty()
+
+
+func advance_march(hours: float) -> void:
+	_march_moving = false
+	if _march.is_empty() or _pending_target != Vector2.INF:
+		return
+	march_phase = minf(1.0, march_phase + hours)
+	for i in range(1, _march.size()):
+		var a: Array = _march[i-1]
+		var b: Array = _march[i]
+		if b[0] < march_phase or b[0] <= a[0]:
+			continue
+		var start := Vector2(a[1], a[2])
+		var segment := Vector2(b[1], b[2]) - start
+		var next := start + segment * inverse_lerp(a[0], b[0], march_phase)
+		_march_moving = next.distance_squared_to(_march_pos) > 0.00000001
+		if _march_moving:
+			_facing[player_id] = -segment.angle()
+		_march_pos = next
+		return
 
 
 func set_state(s: Dictionary, duration: float) -> void:
@@ -124,6 +186,8 @@ func set_state(s: Dictionary, duration: float) -> void:
 	for id in _cur:
 		shown[id] = party_world_pos(id)
 	state = s
+	if _river_vp and _painter.farms.is_empty():
+		_paint_farms()
 	_cur.clear()
 	for id in s.parties:
 		var p: Dictionary = s.parties[id]
@@ -131,9 +195,9 @@ func set_state(s: Dictionary, duration: float) -> void:
 	_prev = {}
 	for id in _cur:
 		_prev[id] = shown.get(id, _cur[id])
-		var dx: float = _cur[id].x - _prev[id].x
-		if absf(dx) > 0.05:
-			_facing[id] = signf(dx)
+		var motion: Vector2 = _cur[id] - _prev[id]
+		if motion.length() > 0.05:
+			_facing[id] = -motion.angle()
 	_anim = 0.0
 	_anim_dur = max(0.05, duration)
 	_update_parked()
@@ -151,6 +215,13 @@ func set_state(s: Dictionary, duration: float) -> void:
 func _update_parked() -> void:
 	_parked.clear()
 	_at.clear()
+	# Bucket gate locations so each stationary party checks only nearby sites.
+	var gates := {}
+	for id in state.settlements:
+		var bucket := Vector2i((settlement_pos(id) / PARK_R).floor())
+		if not gates.has(bucket):
+			gates[bucket] = []
+		gates[bucket].append(id)
 	for pid in state.parties:
 		var p: Dictionary = state.parties[pid]
 		if pid == player_id or p.kind == "player":
@@ -165,7 +236,12 @@ func _update_parked() -> void:
 			if (_prev.get(pid, _cur[pid]) as Vector2).distance_to(_cur[pid]) > 0.05:
 				continue
 			var best := PARK_R
-			for s_id in state.settlements:
+			var cell := Vector2i((_cur[pid] / PARK_R).floor())
+			var nearby := []
+			for y in range(-1, 2):
+				for x in range(-1, 2):
+					nearby.append_array(gates.get(cell + Vector2i(x,y), []))
+			for s_id in nearby:
 				var st: Dictionary = state.settlements[s_id]
 				if st.kind == "hideout" and not st.active:
 					continue
@@ -189,6 +265,8 @@ func _update_parked() -> void:
 
 
 func party_world_pos(id: String) -> Vector2:
+	if id == player_id and has_march():
+		return _march_pos
 	var cur: Vector2 = _cur.get(id, Vector2.ZERO)
 	var prev: Vector2 = _prev.get(id, cur)
 	if prev.distance_to(cur) > 80.0:
@@ -287,7 +365,7 @@ func _on_resized() -> void:
 	if not _has_map or size.x <= 0 or size.y <= 0:
 		return
 	var rel := zoom / fit_zoom if _fitted else 1.0
-	var center := to_world(size * 0.5) if _fitted else world_size * 0.5
+	var center := _center
 	fit_zoom = min(size.x / world_size.x, size.y / world_size.y)
 	if not _fitted:
 		fit()
@@ -300,30 +378,73 @@ func fit() -> void:
 		return
 	fit_zoom = min(size.x / world_size.x, size.y / world_size.y)
 	zoom = fit_zoom
-	offset = (size - world_size * zoom) * 0.5
+	follow_id = ""
+	_yaw = 0.0
+	_pitch_offset = 0.0
 	_fitted = true
+	focus(world_size * 0.5)
 
 
 func focus(world_pos: Vector2, z: float = -1.0) -> void:
 	if z > 0:
-		zoom = clamp(z, fit_zoom * 0.9, close_zoom(MAX_ZOOM))
-	offset = size * 0.5 - world_pos * zoom
-	_clamp_view()
+		zoom = clampf(z, fit_zoom * 0.9, close_zoom(MAX_ZOOM))
+	_center = world_pos.clamp(Vector2.ZERO, world_size)
+	_sync_camera()
+
+
+func _sync_camera() -> void:
+	if not world or size.x < 1 or size.y < 1:
+		return
+	if world.size != Vector2i(size):
+		world.size = Vector2i(size)
+	var close := smoothstep(1.0, 6.0, zoom / fit_zoom)
+	var pitch := deg_to_rad(clampf(89.95 - 39.0 * close + _pitch_offset, 31.0, 89.95))
+	var cam := world.camera
+	cam.fov = lerpf(26.0, 43.0, close)
+	var distance := size.y / (2.0 * zoom * tan(deg_to_rad(cam.fov) * 0.5))
+	var basis := Basis(Vector3.UP, _yaw + 0.30 * close) * Basis(Vector3.RIGHT, -pitch)
+	cam.transform = Transform3D(basis, world.point(_center) + basis.z * distance)
+	world.sun.directional_shadow_max_distance = distance * 2.1
+	world.sun.shadow_enabled = zoom > fit_zoom * 2.0
 
 
 func to_screen(w: Vector2) -> Vector2:
-	return offset + w * zoom
+	var point := world.point(w)
+	if world.camera.is_position_behind(point):
+		return Vector2(-10000,-10000)
+	return world.camera.unproject_position(point)
 
 
 func to_world(p: Vector2) -> Vector2:
-	return (p - offset) / zoom
+	return world.pick(p)
 
 
-func _clamp_view() -> void:
-	var span := world_size * zoom
-	var margin := size * 0.5
-	offset.x = clamp(offset.x, size.x - span.x - margin.x, margin.x)
-	offset.y = clamp(offset.y, size.y - span.y - margin.y, margin.y)
+func _pan(pixels: Vector2) -> void:
+	var basis := world.camera.basis
+	var east := Vector2(basis.x.x, basis.x.z)
+	var south := Vector2(basis.z.x, basis.z.z).normalized()
+	focus(_center - (east * pixels.x + south * pixels.y / basis.y.y) / zoom)
+
+
+func _anchor(point: Vector2, pixel: Vector2) -> void:
+	# Solve for the pivot elevation along the cursor ray. Fixed-point
+	# iteration can oscillate when the ray meets a steep mountainside.
+	var cam := world.camera
+	var goal := world.point(point)
+	var ray := cam.project_ray_normal(pixel)
+	var arm := cam.position - world.point(_center)
+	var lo := 0.0
+	var hi := World.MAX_HEIGHT
+	var pivot := _center
+	for i in 23:
+		var h := (lo + hi) * 0.5
+		var target := goal - arm - ray * ((goal.y - arm.y - h) / ray.y)
+		pivot = Vector2(target.x, target.z).clamp(Vector2.ZERO, world_size)
+		if world.height(pivot) > h:
+			lo = h
+		else:
+			hi = h
+	focus(pivot)
 
 
 func _scale() -> float:
@@ -338,32 +459,42 @@ func close_zoom(k: float) -> float:
 
 # ----------------------------------------------------------- input
 func _gui_input(event: InputEvent) -> void:
+	if not _has_map:
+		return
 	if event is InputEventMouseButton:
 		var mb := event as InputEventMouseButton
 		if mb.pressed and (mb.button_index == MOUSE_BUTTON_WHEEL_UP or mb.button_index == MOUSE_BUTTON_WHEEL_DOWN):
 			var before := to_world(mb.position)
 			var f := 1.15 if mb.button_index == MOUSE_BUTTON_WHEEL_UP else 1.0 / 1.15
 			zoom = clamp(zoom * f, fit_zoom * 0.9, close_zoom(MAX_ZOOM))
-			offset = mb.position - before * zoom
-			_clamp_view()
+			_sync_camera()
+			_anchor(before, mb.position)
 			accept_event()
-		elif mb.button_index == MOUSE_BUTTON_RIGHT or mb.button_index == MOUSE_BUTTON_MIDDLE:
+		elif mb.button_index == MOUSE_BUTTON_RIGHT:
 			_drag = mb.pressed
+			accept_event()
+		elif mb.button_index == MOUSE_BUTTON_MIDDLE:
+			_orbit = mb.pressed
 			accept_event()
 		elif mb.button_index == MOUSE_BUTTON_LEFT and mb.pressed:
 			grab_focus()
 			var h := _hit(mb.position)
+			var target := to_world(mb.position)
 			if mb.double_click and h[0] != "":
-				focus(to_world(mb.position), max(zoom, close_zoom(3.0)))
-			map_clicked.emit(to_world(mb.position), h[0], h[1], mb.shift_pressed)
+				target = settlement_pos(h[1]) if h[0] == "settlement" else party_world_pos(h[1])
+				focus(target, max(zoom, close_zoom(3.0)))
+			map_clicked.emit(target, h[0], h[1], mb.shift_pressed)
 			accept_event()
 	elif event is InputEventMouseMotion:
 		var mm := event as InputEventMouseMotion
 		_mouse = mm.position
-		if _drag:
-			offset += mm.relative
+		if _orbit:
+			_yaw -= mm.relative.x * 0.007
+			_pitch_offset = clampf(_pitch_offset + mm.relative.y * 0.22, -56.0, 42.0)
+			_sync_camera()
+		elif _drag:
+			_pan(mm.relative)
 			follow_id = ""
-			_clamp_view()
 		var h := _hit(mm.position)
 		hover_kind = h[0]
 		hover_id = h[1]
@@ -380,6 +511,7 @@ func _hit(p: Vector2) -> Array:
 
 func _process(delta: float) -> void:
 	_time += delta
+	_marker_age += delta
 	if _anim < 1.0:
 		_anim = min(1.0, _anim + delta / _anim_dur)
 	for e in effects:
@@ -392,7 +524,7 @@ func _process(delta: float) -> void:
 	var focus_owner := get_viewport().gui_get_focus_owner()
 	var typing := focus_owner is LineEdit or focus_owner is SpinBox or focus_owner is TextEdit
 	_show_names = Input.is_key_pressed(KEY_ALT) and not typing
-	if not typing and not covered:
+	if _has_map and not typing and not covered:
 		var pan := Vector2.ZERO
 		if Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT):
 			pan.x += 1
@@ -402,18 +534,21 @@ func _process(delta: float) -> void:
 			pan.y += 1
 		if Input.is_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN):
 			pan.y -= 1
-		if settings != null and not _drag:
+		if settings != null and not _drag and not _orbit:
 			pan += settings.edge_pan()
 		if pan != Vector2.ZERO:
-			offset += pan * 600.0 * delta
+			_pan(pan * 600.0 * delta)
 			follow_id = ""
-			_clamp_view()
-	if follow_id != "" and _cur.has(follow_id):
-		var want := size * 0.5 - party_world_pos(follow_id) * zoom
-		offset = offset.lerp(want, clamp(delta * 4.0, 0.0, 1.0))
-		_clamp_view()
-	terrain_rect.position = offset
-	terrain_rect.size = world_size * zoom
+	if _has_map and follow_id != "" and _cur.has(follow_id):
+		# Follow the displacement exactly. Ease only the initial camera offset,
+		# otherwise a reversal leaves the camera coasting in the old direction.
+		var at := party_world_pos(follow_id)
+		var offset := _center - (_follow_last if _follow_party == follow_id else at)
+		focus(at + offset * exp(-delta * 5.0))
+		_follow_last = at
+		_follow_party = follow_id
+	else:
+		_follow_party = ""
 	queue_redraw()
 
 
@@ -436,17 +571,18 @@ func _draw() -> void:
 	var s := _scale()
 	if show_territory:
 		_draw_territory()
-	_draw_lines(roads)
 	_draw_fords()
 	_draw_fog()
 	_draw_route()
 	for sid in state.settlements:
 		_draw_settlement(sid, s)
-	# painter's order: parties further south (lower on screen) are drawn in front
+	# Keep hit tests and labels ordered by depth as the camera rotates.
 	var order: Array = state.parties.keys()
-	order.sort_custom(func(x, y): return _cur.get(x, Vector2.ZERO).y < _cur.get(y, Vector2.ZERO).y)
+	var back := Vector2(world.camera.basis.z.x, world.camera.basis.z.z)
+	order.sort_custom(func(x, y): return back.dot(_cur[x]) < back.dot(_cur[y]))
 	for pid in order:
 		_draw_party(pid, s)
+	world.finish_frame()
 	_draw_effects()
 	_draw_speeches()
 	if pin_hover != "":
@@ -461,24 +597,9 @@ func _draw() -> void:
 		_text(Vector2(size.x * 0.5, 28), status_text, 16, GOLD)
 
 
-## Dims the world beyond the player's sight radius, with a soft edge.
 func _draw_fog() -> void:
-	if vision <= 0.0 or not _cur.has(player_id):
-		return
-	var c := to_screen(party_world_pos(player_id))
-	var r := vision * zoom
-	var far := 0.0
-	for corner in [Vector2.ZERO, Vector2(size.x, 0), size, Vector2(0, size.y)]:
-		far = maxf(far, c.distance_to(corner))
-	if far <= r:
-		return
-	var edge := clampf(r * 0.12, 4.0, 18.0)
-	for i in 4:      # soft edge: four thin bands fading in
-		var w := edge / 4.0
-		draw_arc(c, r - edge + w * (i + 0.5), 0, TAU, 128, Color(0.03, 0.05, 0.07, 0.3 * (i + 1) / 5.0), w + 0.5)
-	var wide := far - r + 4.0
-	draw_arc(c, r + wide * 0.5, 0, TAU, 128, Color(0.03, 0.05, 0.07, 0.3), wide)
-	draw_arc(c, r, 0, TAU, 128, Color(GOLD, 0.22), 1.2, true)
+	var p := party_world_pos(player_id) if _cur.has(player_id) else Vector2.ZERO
+	world.land.set_shader_parameter("sight", Vector3(p.x, p.y, vision if _cur.has(player_id) else 0.0))
 
 
 func _draw_fords() -> void:
@@ -489,23 +610,9 @@ func _draw_fords() -> void:
 			continue
 		var k := s * 1.1
 		var bridge: bool = f.size() > 3 and str(f[3]) == "bridge"
-		if bridge:
-			# a pontoon bridge: a plank road laid over a row of moored boats
-			for i in 5:
-				var c := p + Vector2(-8 + i * 4, 0) * k
-				draw_rect(Rect2(c - Vector2(1.6, 3.5) * k, Vector2(3.2, 7) * k), Color("6e4526"))
-			draw_rect(Rect2(p - Vector2(10, 1.4) * k, Vector2(20, 2.8) * k), Color("c9a46a"))
-			draw_rect(Rect2(p - Vector2(10, 1.4) * k, Vector2(20, 2.8) * k), OUTLINE, false, 1.0)
-		else:
-			# ferry boat with a little sail
-			var hull := PackedVector2Array([p + Vector2(-7, -1) * k, p + Vector2(7, -1) * k,
-				p + Vector2(5, 3) * k, p + Vector2(-5, 3) * k])
-			var ring := hull.duplicate()
-			ring.append(hull[0])
-			draw_polyline(ring, OUTLINE, 2.0 * k, true)
-			draw_colored_polygon(hull, Color("8a5a32"))
-			draw_line(p + Vector2(0, -1) * k, p + Vector2(0, -11) * k, OUTLINE, 1.6 * k)
-			draw_colored_polygon(PackedVector2Array([p + Vector2(0.5, -10.5) * k, p + Vector2(6, -3) * k, p + Vector2(0.5, -3) * k]), CREAM)
+		world.place("ford:" + str(f), "bridge" if bridge else "boat", Vector2(f[0],f[1]), CREAM, 1.0)
+		if zoom < fit_zoom * 2.5:
+			draw_circle(p, 2.8, CREAM)
 		if zoom > close_zoom(1.5):
 			var nm: String = str(f[2]) if f.size() > 2 and str(f[2]) != "" else ("浮桥" if bridge else "渡口")
 			_text(p + Vector2(0, 15) * k, nm, int(11 * s), Color("cfe3f0"))
@@ -513,39 +620,33 @@ func _draw_fords() -> void:
 
 func _draw_territory() -> void:
 	for st in state.settlements.values():
-		if st.kind != "town" and st.kind != "castle":
+		if st.kind not in ["town", "castle"]:
 			continue
-		var c := faction_color(st.faction)
-		var p := to_screen(Vector2(st.pos[0], st.pos[1]))
-		draw_circle(p, 70.0 * zoom, Color(c, 0.07))
-		draw_arc(p, 70.0 * zoom, 0, TAU, 48, Color(c, 0.18), 1.5, true)
-
-
-func _draw_lines(lines: Array) -> void:
-	var view := Rect2(Vector2(-50, -50), size + Vector2(100, 100))
-	for l in lines:
-		var pts: Array = l.points
-		var poly := PackedVector2Array()
-		var visible := false
-		for pt in pts:
-			var sp := to_screen(Vector2(pt[0], pt[1]))
-			poly.append(sp)
-			if not visible and view.has_point(sp):
-				visible = true
-		if not visible or poly.size() < 2:
+		var center := Vector2(st.pos[0], st.pos[1])
+		if _center.distance_to(center) > 70.0 + size.length() * 1.8 / zoom:
 			continue
-		var main: bool = l.kind == "road"
-		draw_polyline(poly, ROAD if main else TRACK, max(1.0, (1.6 if main else 1.0) * min(zoom, 2.5)), true)
+		var ring := PackedVector2Array()
+		for i in 65:
+			ring.append(to_screen(center + Vector2.from_angle(TAU * i / 64) * 70.0))
+		if not ring.has(Vector2(-10000,-10000)):
+			draw_polyline(ring, Color(faction_color(st.faction), 0.30), 1.6, true)
 
 
-## Rivers are water in the terrain shader, like the sea and the lakes: their shapes (the server's centre
-## lines and widths) are painted once into a mask texture, which terrain.gdshader turns into banks with a
-## ragged edge, shallows, a darker channel and drifting ripples.
+## One terrain mask. Red stores water, green roads, blue farmland.
 const RIVER_PX := 2.0                 # mask pixels per world unit
 var _river_vp: SubViewport
+var _painter: RiverPainter
 
 
-func _paint_rivers(mat: ShaderMaterial) -> void:
+func _paint_farms() -> void:
+	for st in state.get("settlements", {}).values():
+		if st.kind == "village":
+			_painter.farms.append(Vector2(st.pos[0], st.pos[1]))
+	_painter.queue_redraw()
+	_river_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+
+
+func _paint_rivers() -> void:
 	if _river_vp:
 		_river_vp.queue_free()
 	_river_vp = SubViewport.new()
@@ -553,20 +654,32 @@ func _paint_rivers(mat: ShaderMaterial) -> void:
 	_river_vp.transparent_bg = true
 	_river_vp.disable_3d = true
 	_river_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
-	var painter := RiverPainter.new()
-	painter.rivers = rivers
-	painter.k = RIVER_PX
-	_river_vp.add_child(painter)
+	_painter = RiverPainter.new()
+	_painter.rivers = rivers
+	_painter.roads = roads
+	_painter.k = RIVER_PX
+	_river_vp.add_child(_painter)
 	add_child(_river_vp)
-	mat.set_shader_parameter("rivers", _river_vp.get_texture())
-	mat.set_shader_parameter("river_on", 1.0)
+	_paint_farms()
 
 
 class RiverPainter extends Node2D:
+	var farms := PackedVector2Array()
+	var roads: Array = []
 	var rivers: Array = []
 	var k := 2.0
 
 	func _draw() -> void:
+		# Blue channel limits patchwork fields to the farmland around villages.
+		for farm in farms:
+			for j in 12:
+				draw_circle(farm * k, (27.0 - j*1.6)*k, Color(0,0,1,0.14))
+		for road in roads:
+			var line := PackedVector2Array()
+			for pt in road.points:
+				line.append(Vector2(pt[0], pt[1]) * k)
+			if line.size() >= 2:
+				draw_polyline(line, Color.GREEN, (1.45 if road.kind == "road" else 0.82) * k, true)
 		for r in rivers:
 			var pts: Array = r.points
 			var ws: Array = r.get("w", [])
@@ -583,8 +696,8 @@ class RiverPainter extends Node2D:
 				var l := p + n * h
 				var rr := p - n * h
 				if i > 0:
-					draw_colored_polygon(PackedVector2Array([prev_l, l, rr, prev_r]), Color.WHITE)
-				draw_circle(p, h, Color.WHITE)          # round joins: no notches where the line bends
+					draw_colored_polygon(PackedVector2Array([prev_l, l, rr, prev_r]), Color.RED)
+				draw_circle(p, h, Color.RED)          # round joins: no notches where the line bends
 				prev_l = l
 				prev_r = rr
 
@@ -606,21 +719,47 @@ func _draw_route() -> void:
 		draw_arc(e + Vector2(0, 1), 4, 0.2, PI - 0.2, 8, col, 2.0, true)
 	if state.parties.has(player_id):
 		var pp: Dictionary = state.parties[player_id]
-		if pp.target_pos != null and pp.inside == null:
-			var a0 := to_screen(party_world_pos(player_id))
-			var b0 := to_screen(Vector2(pp.target_pos[0], pp.target_pos[1]))
-			draw_dashed_line(a0, b0, Color(0.55, 1.0, 0.6, 0.9), 2.5, 8.0, true)
-			draw_arc(b0, 6, 0, TAU, 20, Color(0.55, 1.0, 0.6, 0.9), 2.0, true)
+		var target := _pending_target
+		if target == Vector2.INF and pp.target_pos != null and pp.inside == null:
+			target = Vector2(pp.target_pos[0], pp.target_pos[1])
+		if target != Vector2.INF:
+			_draw_destination(party_world_pos(player_id), target, GOLD, true)
 	if sel_kind != "party" or not state.parties.has(sel_id) or sel_id == player_id:
 		return
 	var p: Dictionary = state.parties[sel_id]
 	if p.target_pos == null or p.inside != null:
 		return
-	var a := to_screen(party_world_pos(sel_id))
-	var b := to_screen(Vector2(p.target_pos[0], p.target_pos[1]))
-	var c := GOLD if p.mode != "flee" else RED
-	draw_dashed_line(a, b, Color(c, 0.85), 2.0, 7.0, true)
-	draw_circle(b, 4, Color(c, 0.85))
+	_draw_destination(party_world_pos(sel_id), Vector2(p.target_pos[0], p.target_pos[1]), RED if p.mode == "flee" else GOLD, false)
+
+
+func _draw_destination(origin: Vector2, target: Vector2, color: Color, mine: bool) -> void:
+	var a := to_screen(origin)
+	var b := to_screen(target)
+	# Near the horizon a distant endpoint can project millions of pixels
+	# away. Limit dash generation to the visible segment.
+	var limit := size.length() * 1.5
+	if not Rect2(Vector2.ZERO, size).grow(limit).has_point(a):
+		return
+	var offscreen := world.camera.is_position_behind(world.point(target))
+	if offscreen or b.distance_to(a) > limit:
+		var local := world.camera.to_local(world.point(target))
+		b = size * 0.5 + Vector2(local.x, -local.y).normalized() * limit
+	if b.distance_to(a) > 2.0:
+		draw_dashed_line(a, b, Color(color, 0.78), 2.0, 7.0, true)
+	if offscreen or not Rect2(Vector2.ZERO, size).grow(32).has_point(b):
+		return
+	if not mine:
+		draw_circle(b, 4, color)
+		return
+	var pulse := 1.0 - smoothstep(0.0, 0.36, _marker_age)
+	draw_set_transform(b, 0.0, Vector2(1, clampf(world.camera.basis.y.y, 0.45, 1.0)))
+	draw_arc(Vector2.ZERO, 10, 0, TAU, 36, OUTLINE, 4.0, true)
+	draw_arc(Vector2.ZERO, 10, 0, TAU, 36, color, 2.0, true)
+	if pulse > 0:
+		draw_arc(Vector2.ZERO, 11 + 14 * (1.0 - pulse), 0, TAU, 40, Color(CREAM, pulse), 2.0, true)
+	draw_set_transform(Vector2.ZERO)
+	draw_line(b, b + Vector2(0,-27), OUTLINE, 3, true)
+	draw_colored_polygon([b+Vector2(0,-27), b+Vector2(17,-23), b+Vector2(0,-16)], color)
 
 
 func _draw_settlement(sid: String, s: float) -> void:
@@ -629,22 +768,21 @@ func _draw_settlement(sid: String, s: float) -> void:
 	if kind == "hideout" and (not st.active or (vision > 0.0 and not known_hideouts.has(sid))):
 		return
 	var p := to_screen(Vector2(st.pos[0], st.pos[1]))
-	if not Rect2(Vector2(-60, -60), size + Vector2(120, 120)).has_point(p):
+	if not Rect2(Vector2(-80, -80), size + Vector2(160, 160)).has_point(p):
 		return
 	var c := faction_color(st.faction)
 	var sel := sel_kind == "settlement" and sel_id == sid
 	var hov := hover_kind == "settlement" and hover_id == sid
-	var r := 9.0 * s
-	if kind == "town":
-		_icon_town(p, r * 1.25, c)
-	elif kind == "castle":
-		_icon_castle(p, r, c)
-	elif kind == "village":
-		r = 5.5 * s
-		_icon_village(p, r, c, bool(st.raided))
-	else:
-		r = 6.5 * s
-		_icon_hideout(p, r)
+	var scale_factor := 1.18 if kind == "town" else 0.86
+	var detail := "ruin" if kind == "village" and st.raided else kind
+	world.place("s:" + sid, detail, settlement_pos(sid), c, scale_factor)
+	var width := 5.6 if kind in ["castle","town"] else 3.2
+	var base := world.point(settlement_pos(sid))
+	var edge := world.camera.unproject_position(base + world.camera.basis.x * width * scale_factor)
+	var r := maxf(6.0, edge.distance_to(p))
+	if zoom < fit_zoom * 2.2:
+		draw_circle(p, 5.0, OUTLINE)
+		draw_circle(p, 3.5, c)
 	if st.siege != null:
 		var prog: float = float(st.siege.progress)
 		draw_arc(p, r + 9 + 2 * sin(_time * 5.0), 0, TAU, 40, Color(RED, 0.8), 2.5, true)
@@ -657,56 +795,16 @@ func _draw_settlement(sid: String, s: float) -> void:
 	if kind == "hideout" and zoom > close_zoom(1.4):
 		show_name = true
 	if show_name:
-		var fs := int((13 if kind == "town" else 12 if kind == "castle" else 11) * s)
-		_text(p + Vector2(0, r + fs + 2), st.name, fs, CREAM if kind != "hideout" else Color("e09a8a"))
-	_hits.append({"kind": "settlement", "id": sid, "rect": Rect2(p - Vector2(r + 4, r + 4), Vector2(2 * r + 8, 2 * r + 8))})
-
-
-func _icon_town(p: Vector2, r: float, c: Color) -> void:
-	var body := Rect2(p - Vector2(r, r * 0.55), Vector2(2 * r, r * 1.2))
-	draw_rect(body.grow(1.5), OUTLINE)
-	draw_rect(body, c.darkened(0.17))
-	draw_rect(Rect2(body.position, Vector2(body.size.x, r * 0.27)), c.lightened(0.14))
-	draw_rect(Rect2(body.end - Vector2(body.size.x, r * 0.17), Vector2(body.size.x, r * 0.17)), c.darkened(0.39))
-	for i in 4:
-		var x := p.x - r + i * (2 * r / 3.0) - r * 0.18
-		var top := Rect2(x, p.y - r * 0.88, r * 0.36, r * 0.33)
-		draw_rect(top.grow(0.7), OUTLINE)
-		draw_rect(top, c.lightened(0.28))
-	var arch := Vector2(p.x, p.y + r * 0.23)
-	draw_circle(arch, r * 0.22, OUTLINE)
-	draw_rect(Rect2(arch - Vector2(r * 0.22, 0), Vector2(r * 0.44, r * 0.42)), OUTLINE)
-	draw_rect(body, Color(CREAM, 0.8), false, 1.2)
-
-
-func _icon_castle(p: Vector2, r: float, c: Color) -> void:
-	var keep := Rect2(p - Vector2(r * 0.6, r * 1.0), Vector2(r * 1.2, r * 1.7))
-	draw_rect(keep.grow(1.5), OUTLINE)
-	draw_rect(keep, c.darkened(0.1))
-	draw_rect(Rect2(keep.position, Vector2(r * 0.34, keep.size.y)), c.lightened(0.13))
-	draw_rect(Rect2(p.x - r * 0.09, p.y - r * 0.68, r * 0.18, r * 0.4), OUTLINE)
-	draw_rect(Rect2(p.x - r * 0.69, p.y + r * 0.52, r * 1.38, r * 0.19), c.darkened(0.32))
-	for i in 3:
-		draw_rect(Rect2(p.x - r * 0.6 + i * r * 0.45, p.y - r * 1.3, r * 0.3, r * 0.35), c.lightened(0.1))
-	draw_rect(keep, CREAM, false, 1.3)
-
-
-func _icon_village(p: Vector2, r: float, c: Color, raided: bool) -> void:
-	for dx in [-r * 0.7, r * 0.7]:
-		var q := p + Vector2(dx, 0)
-		draw_rect(Rect2(q - Vector2(r * 0.55, 0), Vector2(r * 1.1, r * 0.8)), Color("d8cdb4") if not raided else Color("5a5450"))
-		draw_colored_polygon(PackedVector2Array([q + Vector2(-r * 0.75, 0), q + Vector2(0, -r * 0.8), q + Vector2(r * 0.75, 0)]),
-			c.darkened(0.2) if not raided else Color("3a3330"))
-	if raided:
-		for i in 3:
-			var t := fmod(_time * 0.6 + i * 0.33, 1.0)
-			draw_circle(p + Vector2(sin(i * 2.1) * 3, -r - t * 14), 2.5 + t * 3, Color(0.35, 0.35, 0.35, 0.5 * (1 - t)))
-
-
-func _icon_hideout(p: Vector2, r: float) -> void:
-	draw_colored_polygon(PackedVector2Array([p + Vector2(-r, r * 0.7), p + Vector2(0, -r), p + Vector2(r, r * 0.7)]), BANDIT_COL)
-	draw_polyline(PackedVector2Array([p + Vector2(-r, r * 0.7), p + Vector2(0, -r), p + Vector2(r, r * 0.7), p + Vector2(-r, r * 0.7)]), RED, 1.5)
-	draw_circle(p + Vector2(0, r * 0.2), r * 0.22, RED)
+		var fs := clampi(int((13 if kind == "town" else 11) * s), 11, 20)
+		var label := p + Vector2(0, r * 0.87 + fs + 4)
+		var w := font.get_string_size(st.name, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x
+		var rect := Rect2(label - Vector2(w*0.5+8,fs+2),Vector2(w+16,fs+8))
+		draw_rect(rect,Color("201b15bd"))
+		draw_line(rect.position,rect.position+Vector2(rect.size.x,0),c,2)
+		_text(label, st.name, fs, CREAM if kind != "hideout" else Color("e09a8a"))
+		_hits.append({"kind":"settlement", "id":sid, "rect":rect})
+	var hit := Rect2(p - Vector2(r+4,r*1.55+4), Vector2(2*r+8,2.55*r+8))
+	_hits.append({"kind": "settlement", "id": sid, "rect": hit})
 
 
 func _party_color(p: Dictionary) -> Color:
@@ -731,98 +829,56 @@ func _draw_party(pid: String, s: float) -> void:
 		var lp = state.heroes[state.armies[p.army].leader].party
 		if lp != null and state.parties.has(lp) and party_world_pos(lp).distance_to(party_world_pos(pid)) < 10.0:
 			return
-	var pos := to_screen(party_world_pos(pid))
+	var w := party_world_pos(pid)
+	# Keep the player's miniature visible beside the gate while stationed.
+	if pid == player_id and p.inside != null and state.settlements.has(p.inside):
+		w += Vector2(8.5, 5.0)
+	var pos := to_screen(w)
 	if not Rect2(Vector2(-60, -60), size + Vector2(120, 120)).has_point(pos):
 		return
 	var c := _party_color(p)
 	var sel := sel_kind == "party" and sel_id == pid
 	var hov := hover_kind == "party" and hover_id == pid
 	var kind: String = p.kind
-	var face: float = _facing.get(pid, 1.0)
+	var angle: float = _facing.get(pid, 0.0)
 	var moving := _is_moving(pid, p)
 	var ph := _time * 11.0 + float(pid.hash() % 97)
 	var k := s * 1.1
-	var horse: Color = HORSE_COLS[absi(pid.hash()) % HORSE_COLS.size()]
 	var label := ""
 	var label_col := CREAM
-	var top := 22.0 * k
-
-	# ground shadow + selection ring (like the M&B map party marker)
-	draw_set_transform(pos, 0.0, Vector2(1.0, 0.4))
-	draw_circle(Vector2.ZERO, 11.0 * k, Color(0, 0, 0, 0.28))
-	if sel or hov:
-		draw_arc(Vector2.ZERO, 14.0 * k, 0, TAU, 32, Color(GOLD, 0.9 if sel else 0.5), 2.5)
+	var boat := bool(p.get("boat", false))
+	var foot := kind in ["bandit", "refugee", "villager"]
+	var model := "boat" if boat else ("foot" if foot else "rider")
+	var big: bool = p.army != null and state.armies.has(p.army) and state.armies[p.army].leader == p.hero
+	var n := _army_size(p.army) if big else int(p.size)
 	if kind == "player":
-		draw_arc(Vector2.ZERO, 17.0 * k, 0, TAU, 32, Color(0.55, 1.0, 0.6, 0.35 + 0.2 * sin(_time * 3.0)), 2.5)
-	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
-
-	if bool(p.get("boat", false)):
-		var bc2 := Color.WHITE if p.side == "__player" else faction_color(p.side)
-		_draw_boat(pos, k, face, ph, moving, bc2)
-		label = ("你 %d · 船上" % int(p.size)) if (kind == "player" and (hov or sel or _show_names)) else label
+		c = GOLD
 		label_col = GOLD
-		top = 40.0 * k
-		kind = "_boat"
-	match kind:
-		"_boat":
-			pass
-		"player":
-			var bc := Color.WHITE if p.side == "__player" else faction_color(p.side)
-			_draw_escort(pos, k, face, ph, moving, horse, bc, int(p.size))
-			_draw_rider(pos, k * 1.1, face, ph, moving, horse, Color("3f6fb0"), bc, 1.25, GOLD)
-			top = 46.0 * k
-			label = ("你 %d" % int(p.size)) if (hov or sel or _show_names) else ""
-			label_col = GOLD
-		"lord", "merc":
-			var big: bool = p.army != null and state.armies.has(p.army) and state.armies[p.army].leader == p.hero
-			var ruler: bool = p.hero != null and state.kingdoms.has(p.faction) and state.kingdoms[p.faction].ruler == p.hero
-			var n := _army_size(p.army) if big else int(p.size)
-			_draw_escort(pos, k, face, ph, moving, horse, c, n)
-			_draw_rider(pos, k * (1.12 if big else 1.0), face, ph, moving, horse, c.darkened(0.15), c,
-				1.35 if big else 1.0, GOLD if ruler else (MERC_COL if kind == "merc" else Color.TRANSPARENT))
-			top = (49.0 if big else 39.0) * k
-			if sel or hov or _show_names:
-				label = ("军团 %d" % n) if big else str(n)
-				if p.hero != null:
-					label = "%s %s" % [state.heroes[p.hero].name, label]
-			label_col = Color(c.lightened(0.55))
-		"caravan":
-			_draw_packhorse(pos + Vector2(-7 * face, 1) * k, k, face, ph + 1.5, moving, Color("8a6a48"))
-			_draw_rider(pos + Vector2(4 * face, 0) * k, k * 0.9, face, ph, moving, horse, Color("a77b46"), c, 0.7, Color.TRANSPARENT)
-			top = 30.0 * k
-			label = "商队 %d" % int(p.size) if (hov or sel or _show_names) else ""
-		"villager":
-			_draw_packhorse(pos + Vector2(5 * face, 1) * k, k * 0.8, face, ph + 1.5, moving, Color("9a9086"))
-			_draw_walker(pos + Vector2(-4 * face, 0) * k, k, face, ph, moving, Color("d8cdb0"), false)
-			top = 14.0 * k
-			label = "村民" if (hov or sel or _show_names) else ""
-		"bandit":
-			var n := clampi(1 + int(p.size) / 12, 2, 4)
-			for i in n:
-				var off := Vector2((i - (n - 1) * 0.5) * 6.0, (i % 2) * 3.0 - 1.5) * k
-				_draw_walker(pos + off, k, face, ph + i * 1.7, moving, BANDIT_SHIRT, i == 0)
-			top = 17.0 * k
-			label = str(int(p.size)) if (hov or sel or _show_names) else ""
-			label_col = Color("e09a8a")
-		"refugee":
-			# a straggling file of people in grey, bundles on their backs, one donkey
-			var n := clampi(2 + int(p.size) / 8, 3, 5)
-			_draw_packhorse(pos + Vector2(-(n * 3.0 + 4) * face, 1) * k, k * 0.7, face, ph + 2.3, moving, Color("8e8478"))
-			for i in n:
-				var off := Vector2((i - (n - 1) * 0.5) * -5.0 * face, (i % 2) * 2.5 - 1.0) * k
-				var shirt := Color("8d8a80") if i % 2 == 0 else Color("a49a86")
-				_draw_walker(pos + off, k * (0.8 if i % 3 == 2 else 0.95), face, ph + i * 1.3, moving, shirt, false)
-				draw_circle(pos + off + Vector2(-2.2 * face, -10.5) * k, 2.0 * k, Color("6d5a40"))   # bundle
-			top = 15.0 * k
-			label = ("流民 %d" % int(p.size)) if (hov or sel or _show_names) else ""
-			label_col = Color("cfc6b0")
-		"hunter":
-			_draw_rider(pos + Vector2(-5 * face, 1) * k, k * 0.85, face, ph + 2.0, moving, HORSE_COLS[2], HUNTER_COL.darkened(0.3), HUNTER_COL, 0.0, Color.TRANSPARENT)
-			_draw_rider(pos + Vector2(4 * face, 0) * k, k * 0.9, face, ph, moving, horse, HUNTER_COL.darkened(0.2), HUNTER_COL, 0.0, Color.TRANSPARENT)
-			top = 18.0 * k
-			label = "游侠 %d" % int(p.size) if (hov or sel or _show_names) else ""
-		_:
-			_draw_walker(pos, k, face, ph, moving, c, false)
+	elif kind == "bandit":
+		c = Color("a43e26")
+		label_col = Color("ffab91")
+	else:
+		label_col = c.lightened(0.55)
+	var scale_factor := clampf(5.5 * k / zoom, 0.55, 2.8) * (1.17 if big or kind == "player" else 1.0)
+	world.place("p:" + pid, model, w, c, scale_factor, angle, sin(ph) if moving else 0.0)
+	var top := maxf(12.0, (3.3 if foot else 6.2) * scale_factor * zoom)
+	if not boat and not foot and (n >= 30 or kind in ["hunter", "caravan"]):
+		var heading := Vector2(cos(angle), -sin(angle))
+		var behind := w - heading * 3.5 * scale_factor
+		world.place("escort:" + pid, "pack" if kind == "caravan" else "rider", behind, c.darkened(.24), scale_factor*.72, angle, sin(ph+1.3) if moving else 0.0)
+	if zoom < fit_zoom * 2.5:
+		draw_circle(pos, 5, OUTLINE)
+		draw_circle(pos, 3.5, c)
+	if sel or hov or kind == "player":
+		var ring := PackedVector2Array()
+		for i in 41:
+			ring.append(to_screen(w + Vector2.from_angle(TAU*i/40) * scale_factor * 2.6))
+		draw_polyline(ring, Color(GOLD, 0.88), 2.0, true)
+	if sel or hov or _show_names:
+		var title: String = {"player":"你", "caravan":"商队", "villager":"村民", "refugee":"流民", "hunter":"游侠"}.get(kind, "")
+		if kind in ["lord","merc"] and p.hero != null:
+			title = state.heroes[p.hero].name
+		label = "%s %s%d%s" % [title, "军团 " if big else "", n, " · 船上" if boat else ""]
 
 	var named := label != ""
 	if p.mode == "siege" and named:
@@ -838,160 +894,12 @@ func _draw_party(pid: String, s: float) -> void:
 	_hits.append({"kind": "party", "id": pid, "rect": Rect2(pos + Vector2(-13, -top) * Vector2(k, 1), Vector2(26 * k, top + 6 * k))})
 
 
-## A river junk (楼船 in small): a dark hull with a raised stern, a mat sail in the party's colours, oars
-## dipping as it goes, ripples on the water. Bobs gently.
-func _draw_boat(pos: Vector2, k: float, face: float, ph: float, moving: bool, sail: Color) -> void:
-	var bob := sin(_time * 2.2 + ph * 0.1) * 1.2 * k
-	var p := pos + Vector2(0, bob)
-	# ripples / wake
-	for i in 3:
-		var t := fmod(_time * 0.6 + i / 3.0, 1.0)
-		var r := (10.0 + t * 14.0) * k
-		draw_set_transform(pos + Vector2(-6.0 * face * t, 2), 0.0, Vector2(1.0, 0.35))
-		draw_arc(Vector2.ZERO, r, 0, TAU, 28, Color(0.85, 0.95, 1.0, 0.35 * (1.0 - t)), 1.5)
-		draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
-	# oars
-	if moving:
-		for i in 3:
-			var x := (-7.0 + i * 6.0)
-			var sw := sin(_time * 6.0 + i) * 3.0
-			draw_line(p + Vector2(x * face, 1) * k, p + Vector2((x - 4 + sw) * face, 7) * k, Color("5a4630"), 1.4 * k, true)
-	# hull: low and long, the stern raised (楼)
-	_shape(p, k, face, [Vector2(-16, -2), Vector2(14, -2), Vector2(18, -6), Vector2(16, 2), Vector2(10, 5),
-		Vector2(-12, 5), Vector2(-17, 1)], Color("6b4a2c"))
-	_shape(p, k, face, [Vector2(-15, -2), Vector2(-15, -9), Vector2(-7, -9), Vector2(-7, -2)], Color("8a6440"))   # stern cabin
-	draw_line(p + Vector2(-16 * face, -10) * k, p + Vector2(-6 * face, -10) * k, Color("3a2a1a"), 1.6 * k, true)
-	# mast and mat sail
-	draw_line(p + Vector2(3 * face, -2) * k, p + Vector2(3 * face, -30) * k, Color("3a2a1a"), 1.8 * k, true)
-	_shape(p, k, face, [Vector2(4, -28), Vector2(13, -26), Vector2(14, -6), Vector2(4, -6)], sail.lerp(Color("d8c9a0"), 0.35))
-	for y in [-22.0, -16.0, -11.0]:
-		draw_line(p + Vector2(4 * face, y) * k, p + Vector2(13.5 * face, y + 0.5) * k, Color(0.25, 0.2, 0.12, 0.6), 1.0 * k, true)   # battens
-	# a pennant
-	_shape(p, k, face, [Vector2(3, -30), Vector2(10, -32 + sin(_time * 5.0)), Vector2(3, -34)], sail, false)
-
-
 func _is_moving(pid: String, p: Dictionary) -> bool:
+	if pid == player_id and has_march():
+		return time_flowing and _march_moving
 	if not time_flowing or p.mode in ["siege", "raid", "idle"]:
 		return false
 	return _prev.get(pid, Vector2.ZERO).distance_to(_cur.get(pid, Vector2.ZERO)) > 0.01
-
-
-## Builds an outline+fill polygon in figure space (x mirrored by facing), units * k.
-func _shape(pos: Vector2, k: float, face: float, pts: Array, col: Color, outline := true) -> void:
-	var poly := PackedVector2Array()
-	for q in pts:
-		poly.append(pos + Vector2(q.x * face, q.y) * k)
-	if outline:
-		var ring := poly.duplicate()
-		ring.append(poly[0])
-		draw_polyline(ring, OUTLINE, 2.2 * k, true)
-	draw_colored_polygon(poly, col)
-
-
-func _limb(pos: Vector2, k: float, face: float, a: Vector2, b: Vector2, col: Color, w: float) -> void:
-	var pa := pos + Vector2(a.x * face, a.y) * k
-	var pb := pos + Vector2(b.x * face, b.y) * k
-	draw_line(pa, pb, OUTLINE, (w + 1.6) * k, true)
-	draw_line(pa, pb, col, w * k, true)
-
-
-## A horse with its rider; the rider carries a banner (banner_scale 0 = none).
-## Figure space: origin at the hooves, +x = forward, -y = up; one unit ~ 1 px at k = 1.
-func _draw_rider(pos: Vector2, k: float, face: float, ph: float, moving: bool, horse: Color,
-		tunic: Color, banner: Color, banner_scale: float, trim: Color) -> void:
-	var g := sin(ph) if moving else 0.0
-	var g2 := sin(ph + PI) if moving else 0.0
-	var bob := absf(sin(ph)) * 0.8 if moving else 0.0
-	var o := pos + Vector2(0, -bob) * k
-	# far legs (darker), then body, then near legs
-	var far := horse.darkened(0.3)
-	_limb(o, k, face, Vector2(-5, -6), Vector2(-5 - 2.5 * g2, 0 + bob), far, 1.6)
-	_limb(o, k, face, Vector2(5, -6), Vector2(5 + 2.5 * g, 0 + bob), far, 1.6)
-	# tail
-	_limb(o, k, face, Vector2(-8, -9), Vector2(-10.5 - 0.8 * g, -4.5), horse.darkened(0.45), 1.5)
-	# body, neck, head
-	_shape(o, k, face, [Vector2(-8, -10), Vector2(-4, -11.5), Vector2(5, -11.5), Vector2(8, -10),
-		Vector2(8, -6.5), Vector2(4, -5.5), Vector2(-5, -5.5), Vector2(-8.5, -7)], horse)
-	_shape(o, k, face, [Vector2(5, -11), Vector2(8.5, -16.5), Vector2(11, -16.5), Vector2(12.5, -14),
-		Vector2(11, -13.2), Vector2(9.5, -13.5), Vector2(8.5, -9)], horse)
-	_limb(o, k, face, Vector2(8.5, -16.3), Vector2(6.5, -12.5), horse.darkened(0.45), 1.2)  # mane
-	_limb(o, k, face, Vector2(-5, -6), Vector2(-5 + 2.5 * g, 0 + bob), horse, 1.8)
-	_limb(o, k, face, Vector2(5, -6), Vector2(5 - 2.5 * g2, 0 + bob), horse, 1.8)
-	# saddle cloth in the party colour
-	_shape(o, k, face, [Vector2(-3, -11.8), Vector2(3, -11.8), Vector2(2.5, -7.5), Vector2(-2.5, -7.5)], banner.darkened(0.2), false)
-	# rider: leg, torso, head
-	_limb(o, k, face, Vector2(0, -11), Vector2(1.5, -7.5), Color("4a3a2a"), 1.6)
-	_shape(o, k, face, [Vector2(-1.8, -11.5), Vector2(1.8, -11.5), Vector2(1.5, -17), Vector2(-1.5, -17)], tunic)
-	draw_circle(o + Vector2(0.3 * face, -18.8) * k, 2.3 * k, OUTLINE)
-	draw_circle(o + Vector2(0.3 * face, -18.8) * k, 1.6 * k, Color("e3c3a0"))
-	draw_circle(o + Vector2(0.3 * face, -19.6) * k, 1.4 * k, Color("8d939a"))   # helmet
-	if banner_scale <= 0.0:
-		_limb(o, k, face, Vector2(1.5, -14), Vector2(8, -21), Color("b8b0a0"), 0.9)   # spear
-		return
-	# banner pole held upright, flag streaming backwards and waving
-	var hgt := 16.0 * banner_scale
-	var bx := 2.2
-	var base_y := -13.0
-	var tip := base_y - 8.0 - hgt
-	_limb(o, k, face, Vector2(bx, base_y), Vector2(bx, tip), Color("d9cfb8"), 1.0)
-	var fw := 8.5 * banner_scale
-	var fh := 6.5 * banner_scale
-	var flag := PackedVector2Array()
-	var n := 5
-	for i in n + 1:
-		var t := float(i) / n
-		var wave := sin(_time * 5.0 + t * 4.0 + ph * 0.1) * 0.9 * t * banner_scale
-		flag.append(o + Vector2((bx - t * fw) * face, tip + 0.5 + wave) * k)
-	for i in range(n, -1, -1):
-		var t := float(i) / n
-		var wave := sin(_time * 5.0 + t * 4.0 + ph * 0.1) * 0.9 * t * banner_scale
-		flag.append(o + Vector2((bx - t * fw) * face, tip + 0.5 + fh + wave - t * 1.2) * k)
-	var ring := flag.duplicate()
-	ring.append(flag[0])
-	draw_colored_polygon(flag, banner)
-	draw_polyline(ring, trim if trim.a > 0.0 else OUTLINE, (1.6 if trim.a > 0.0 else 1.2) * k, true)
-	if trim == GOLD:
-		draw_circle(o + Vector2(bx * face, tip - 1.2) * k, 1.6 * k, GOLD)
-
-
-## Extra riders trailing behind a lord, more for bigger parties (purely visual).
-func _draw_escort(pos: Vector2, k: float, face: float, ph: float, moving: bool, horse: Color, c: Color, n: int) -> void:
-	var extra := 0
-	if n >= 30:
-		extra = 1
-	if n >= 90:
-		extra = 2
-	for i in extra:
-		var off := Vector2(-9.0 - i * 6.0, -3.0 + i * 5.0) * k
-		off.x *= face
-		_draw_rider(pos + off, k * 0.78, face, ph + 1.3 + i, moving, horse.darkened(0.15 + i * 0.1), c.darkened(0.35), c, 0.0, Color.TRANSPARENT)
-
-
-func _draw_walker(pos: Vector2, k: float, face: float, ph: float, moving: bool, shirt: Color, rag: bool) -> void:
-	var g := sin(ph) * 2.2 if moving else 0.0
-	_limb(pos, k, face, Vector2(0, -6), Vector2(-g, 0), Color("3c3228"), 1.5)
-	_limb(pos, k, face, Vector2(0, -6), Vector2(g, 0), Color("4d4134"), 1.5)
-	_shape(pos, k, face, [Vector2(-1.8, -6), Vector2(1.8, -6), Vector2(1.5, -11.5), Vector2(-1.5, -11.5)], shirt)
-	_limb(pos, k, face, Vector2(0.5, -10.5), Vector2(3 + g * 0.3, -7), shirt.darkened(0.2), 1.1)
-	draw_circle(pos + Vector2(0.2 * face, -13.3) * k, 2.2 * k, OUTLINE)
-	draw_circle(pos + Vector2(0.2 * face, -13.3) * k, 1.5 * k, Color("d9b896"))
-	if rag:
-		# tattered red rag on a stick: the bandit band's "banner"
-		_limb(pos, k, face, Vector2(2.5, -9), Vector2(2.5, -20), Color("6b5a44"), 0.9)
-		_shape(pos, k, face, [Vector2(2.5, -20), Vector2(-3, -19), Vector2(-1.5, -17.5), Vector2(-3.5, -16), Vector2(2.5, -16)], Color("9e2b25"))
-
-
-func _draw_packhorse(pos: Vector2, k: float, face: float, ph: float, moving: bool, col: Color) -> void:
-	var g := sin(ph) * 2.0 if moving else 0.0
-	_limb(pos, k, face, Vector2(-4, -5), Vector2(-4 - g, 0), col.darkened(0.3), 1.5)
-	_limb(pos, k, face, Vector2(4, -5), Vector2(4 + g, 0), col.darkened(0.3), 1.5)
-	_shape(pos, k, face, [Vector2(-6.5, -9), Vector2(5, -9.5), Vector2(6.5, -8), Vector2(6, -5), Vector2(-6, -5)], col)
-	_shape(pos, k, face, [Vector2(4.5, -9), Vector2(7, -13), Vector2(9.5, -12.5), Vector2(9, -10.5), Vector2(6.5, -8)], col)
-	_limb(pos, k, face, Vector2(-4, -5), Vector2(-4 + g, 0), col, 1.6)
-	_limb(pos, k, face, Vector2(4, -5), Vector2(4 - g, 0), col, 1.6)
-	# packs
-	_shape(pos, k, face, [Vector2(-5, -9), Vector2(2, -9), Vector2(2.5, -13), Vector2(-4.5, -13)], Color("c9a46a"))
-	_limb(pos, k, face, Vector2(-1.5, -9), Vector2(-1.5, -13), Color("6b4c2c"), 0.8)
 
 
 func _army_size(aid: String) -> int:

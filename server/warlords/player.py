@@ -159,6 +159,16 @@ def move(w: World, target: dict) -> dict:
     from . import boats as BT
     if BT.sailing(p):
         return {"ok": False, "message": "船正在江上走：要下船，先点「靠岸」"}
+    # A click queued behind a completed step belongs to the old hour.
+    phase = target.get("march_phase")
+    if target.get("march_hour") == w.hour and type(phase) in (int, float):
+        M.advance_to_turn(w, p, phase)
+    if target.get("kind") == "stop":
+        if not p.inside and p.mode not in ("raid", "siege"):
+            w.player.pop("following", None)
+            _stop(p)
+            p.order = None
+        return {"ok": True}
     w.player.pop("resting", None)                # marching off ends any waiting
     if p.mode == "siege":
         s = w.settlements.get(p.memo.pop("siege", None))

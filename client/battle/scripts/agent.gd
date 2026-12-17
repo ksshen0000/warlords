@@ -435,7 +435,9 @@ func start_block(dir: int) -> void:
 	if switch_t > 0.0:
 		return
 	if using_ranged:
-		return                  # bow / crossbow in hand: no guard
+		if state == AIM:
+			_set_state(IDLE, 0.0)
+		return                  # cancel a draw without firing
 	if state == IDLE or state == READY or (state == BLOCK and dir != block_dir):
 		if state != BLOCK:
 			_set_state(BLOCK, 0.0)
@@ -588,7 +590,15 @@ func use_melee(idx := -1) -> void:
 		rig.set_weapon(weapon())
 
 
+var _contact_pose := {}
+
+
 func _set_state(s: int, length: float) -> void:
+	# Keep the point of contact through the start of recovery, including thrusts.
+	if is_player and s == RECOVER and state == STRIKE and hit_done:
+		_contact_pose = pose()
+	else:
+		_contact_pose = {}
 	state = s
 	state_t = 0.0
 	state_len = length
@@ -699,9 +709,9 @@ func _move(dt: float) -> void:
 		var tgt_speed := 0.0
 		var turn_rate := tuning.horse_turn * (1.35 - 0.6 * clampf(speed / top, 0.0, 1.0))
 		if steer_direct:
-			# player: W gallops, S reins in, neither = the horse slowly loses pace
+			# player: W gallops, S reins in, release to keep pace
 			heading += -intent_turn * turn_rate * dt
-			tgt_speed = top if intent_throttle > 0.0 else (0.0 if intent_throttle < 0.0 else maxf(0.0, speed - 2.0 * dt))
+			tgt_speed = top if intent_throttle > 0.0 else (0.0 if intent_throttle < 0.0 else speed)
 			if intent_throttle > 0.0 and not intent_run:
 				tgt_speed = tuning.canter
 		else:
@@ -741,6 +751,8 @@ func _move(dt: float) -> void:
 			mult *= tuning.backward
 		var want_v := m * top * mult
 		var acc := tuning.foot_accel
+		if is_player and not down:
+			acc *= 1.55 if m.is_zero_approx() else 1.22
 		velocity.x = move_toward(velocity.x, want_v.x, acc * dt)
 		velocity.z = move_toward(velocity.z, want_v.z, acc * dt)
 		if not down:
@@ -1069,8 +1081,14 @@ func pose() -> Dictionary:
 	if mounted:
 		crouch = 0.0
 		step = 0.0
-	return {"arm": arm, "weapon": wdir, "off": off, "larm": larm, "shooting": shooting, "twist": twist,
+	var result := {"arm": arm, "weapon": wdir, "off": off, "larm": larm, "shooting": shooting, "twist": twist,
 		"lean": lean, "crouch": crouch, "step": step, "reach": reach, "lreach": lreach}
+	if state == RECOVER and not _contact_pose.is_empty():
+		var t := smoothstep(0.045, maxf(0.06, state_len), state_t)
+		for key in result:
+			if key != "shooting":
+				result[key] = lerp(_contact_pose[key], result[key], t)
+	return result
 
 
 ## Where a shoulder is (own frame) for a pose: the chest twists, leans and lunges with the swing.
@@ -1099,14 +1117,17 @@ func _check_strike() -> void:
 	if hit_done or p > rules.num("combat", "active_to", 0.95):
 		_prev_seg = seg
 		return
-	var segs := [seg]
-	if not _prev_seg.is_empty():
-		segs.append([(_prev_seg[0] + seg[0]) * 0.5, (_prev_seg[1] + seg[1]) * 0.5])
-		segs.append(_prev_seg)
-	var motion: Vector3 = (seg[1] - _prev_seg[1]) if not _prev_seg.is_empty() else forward()
+	# Walk the blade forward in time so the first body touched wins.
+	var prev := _prev_seg if not _prev_seg.is_empty() else seg
+	var motion: Vector3 = seg[1] - prev[1] if not _prev_seg.is_empty() else forward()
+	var travel := maxf(motion.length(), prev[0].distance_to(seg[0]))
+	var steps := clampi(ceili(travel / 0.12), 1, 8)
 	_prev_seg = seg
-	for s in segs:
-		var hit: Array = battle.segment_hit(self, s[0], s[1], 0.08)
+	for i in range(1, steps + 1):
+		var t := float(i) / steps
+		var hilt: Vector3 = prev[0].lerp(seg[0], t)
+		var tip: Vector3 = prev[1].lerp(seg[1], t)
+		var hit: Array = battle.segment_hit(self, hilt, tip, 0.08)
 		if not hit.is_empty():
 			hit_done = true
 			var early := p < rules.num("combat", "active_from", 0.22)

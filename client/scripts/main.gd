@@ -52,6 +52,9 @@ var api: Node
 var map: Control
 var report_popup: Control
 var menu_panel: PanelContainer
+var dock := PanelContainer.new()
+var menu_shade := ColorRect.new()
+var _space_since := -1
 var quest_screen: Control          # the quest log (Q)
 var front: Control                 # title / new game / pause / save & load pages (front_menu.gd)
 var settings: Control
@@ -276,7 +279,6 @@ func _build_ui() -> void:
 	root.add_child(map_holder)
 	map = MapViewScript.new()
 	map.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	map.hint = "左键 行军 · Shift+左键 查看 · 空格 等待 · T 扎营 · 1 暂停 2 正常 3 快进 · I 物品 C 角色 P 部队 Q 差事 N 天下 K 朝议 L 编年史 · Alt 显示名字 · F 回到自己 · Esc 菜单"
 	map.selection_changed.connect(func(_k, _i):
 		if _k != "" and _k != "player" and side_panel.visible:
 			tabs.current_tab = 1
@@ -294,16 +296,18 @@ func _build_ui() -> void:
 	feed_box = VBoxContainer.new()
 	feed_box.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT)
 	feed_box.offset_left = 14
-	feed_box.offset_bottom = -30
+	feed_box.offset_bottom = -60
 	feed_box.grow_vertical = Control.GROW_DIRECTION_BEGIN
 	feed_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	feed_box.add_theme_constant_override("separation", 2)
 	map_holder.add_child(feed_box)
 
+	menu_shade.color = Color(0.02, 0.025, 0.03, 0.44)
+	menu_shade.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	menu_shade.hide()
+	map_holder.add_child(menu_shade)
 	var menu_anchor := CenterContainer.new()
-	menu_anchor.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
-	menu_anchor.offset_top = -10
-	menu_anchor.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	menu_anchor.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	menu_anchor.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	map_holder.add_child(menu_anchor)
 	menu_panel = PlayerMenuScript.new()
@@ -354,20 +358,39 @@ func _build_ui() -> void:
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	head.add_child(spacer)
-	for spec in [["物品 I", "物品：兵器、甲胄、坐骑与货物", _open_gear],
-			["角色 C", "角色：等级、属性、技能、武器熟练度", _open_character],
-			["部队 P", "部队：兵种、晋升、遣散、俘虏", _open_party],
-			["差事 Q", "差事：进行中的与已了结的，委托人、期限、酬劳、进展", _open_quests],
-			["天下 N", "天下大势：你的概况、所选目标详情、诸国、朝议、编年史", func(): _toggle_side(2)],
-			["存档 F5", "保存游戏；读档在暂停菜单（Esc）里", _open_saves],
-			["菜单 Esc", "暂停菜单：保存、读取、设置、返回主菜单", func(): front.show_pause()]]:
+	dock.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
+	dock.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	var frame := bsb.duplicate() as StyleBoxFlat
+	frame.border_width_top = 2
+	frame.border_width_bottom = 0
+	frame.bg_color = Color("191d1df5")
+	dock.add_theme_stylebox_override("panel", frame)
+	map_holder.add_child(dock)
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 6)
+	dock.add_child(row)
+	for spec in [["扎营 T", "原地扎营等待，再按 T 收营", _toggle_camp],
+			["差事 Q", "委托、期限与酬劳", _open_quests],
+			["天下 N", "人物、城镇与诸国", func(): _toggle_side(1 if map.sel_kind != "" else 2)],
+			["朝议 K", "查看朝议", func(): _toggle_side(3)],
+			["物品 I", "装备与货物", _open_gear],
+			["角色 C", "属性、技能与熟练度", _open_character],
+			["部队 P", "晋升、遣散与俘虏", _open_party],
+			["存档 F5", "保存游戏；读档在暂停菜单（Esc）里", _open_saves, head],
+			["菜单 Esc", "暂停菜单：保存、读取、设置、返回主菜单", func(): front.show_pause(), head]]:
 		var b := Button.new()
 		b.text = spec[0]
 		b.tooltip_text = spec[1]
 		b.focus_mode = Control.FOCUS_NONE
 		var cb: Callable = spec[2]
 		b.pressed.connect(func(): cb.call())
-		head.add_child(b)
+		if spec.size() == 4:
+			spec[3].add_child(b)
+		else:
+			b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			b.custom_minimum_size.y = 36
+			b.add_theme_color_override("font_color", GOLD)
+			row.add_child(b)
 
 	# ---- waiting in town / camp: a button to stop (Warband's waiting screen)
 	rest_btn = Button.new()
@@ -399,7 +422,7 @@ func _build_ui() -> void:
 	side_panel.offset_left = -480
 	side_panel.offset_top = 48
 	side_panel.offset_right = -8
-	side_panel.offset_bottom = -8
+	side_panel.offset_bottom = -58
 	side_panel.add_theme_stylebox_override("panel", _style(Color(0.07, 0.09, 0.10, 0.94)))
 	side_panel.visible = false
 	map_holder.add_child(side_panel)
@@ -494,7 +517,8 @@ func go_to_place(id: String) -> void:
 		_toast("先关掉当前的菜单")
 		return
 	hold = false
-	api.move({"kind": "place", "id": id})
+	map.preview_move(map.settlement_pos(id))
+	api.move(map.march_order({"kind": "place", "id": id}))
 	if follow:
 		map.follow_id = "player"
 
@@ -584,13 +608,17 @@ func _on_map_clicked(world_pos: Vector2, kind: String, id: String, shift: bool) 
 	if kind == "party" and id == "player":
 		_toggle_side(0)
 		return
+	side_panel.hide()
 	hold = false
 	if kind == "settlement":
-		api.move({"kind": "place", "id": id})
+		map.preview_move(map.settlement_pos(id))
+		api.move(map.march_order({"kind": "place", "id": id}))
 	elif kind == "party":
-		api.move({"kind": "party", "id": id})
+		map.preview_move(map.party_world_pos(id))
+		api.move(map.march_order({"kind": "party", "id": id}))
 	else:
-		api.move({"kind": "point", "pos": [world_pos.x, world_pos.y]})
+		map.preview_move(world_pos)
+		api.move(map.march_order({"kind": "point", "pos": [world_pos.x, world_pos.y]}))
 	if follow:
 		map.follow_id = "player"
 
@@ -598,7 +626,15 @@ func _on_map_clicked(world_pos: Vector2, kind: String, id: String, shift: bool) 
 ## Mount & Blade style keys. Warband: time passes while you travel or hold Space;
 ## Bannerlord: 1 pause / 2 play / 3 fast forward, C·P·I party, N encyclopedia, K kingdom,
 ## L / Q log, Alt names, Esc closes the top window or opens the game menu.
+func _input(event: InputEvent) -> void:
+	# Handle Tab before Godot moves focus to the next button on the sheet.
+	if event is InputEventKey and event.keycode == KEY_TAB and (_menu_open() or side_panel.visible or quest_screen.visible):
+		_unhandled_input(event)
+
+
 func _unhandled_input(event: InputEvent) -> void:
+	if event is InputEventKey and event.keycode == KEY_SPACE and not event.pressed:
+		_space_since = -1
 	if not (event is InputEventKey and event.pressed and not event.echo):
 		return
 	var key := (event as InputEventKey).keycode
@@ -610,7 +646,7 @@ func _unhandled_input(event: InputEvent) -> void:
 	if settings.visible or _typing():
 		return
 	if quest_screen.visible and not front.visible:
-		if key in [KEY_ESCAPE, KEY_Q]:
+		if key in [KEY_ESCAPE, KEY_TAB, KEY_Q]:
 			quest_screen.close()
 		get_viewport().set_input_as_handled()
 		return
@@ -620,25 +656,43 @@ func _unhandled_input(event: InputEvent) -> void:
 			front.back()
 		get_viewport().set_input_as_handled()
 		return
+	if _menu_open() and key >= KEY_1 and key <= KEY_9:
+		if not api.pending():
+			menu_panel.choose(key - KEY_1)
+		get_viewport().set_input_as_handled()
+		return
 	var handled := true
 	match key:
 		KEY_F5:
 			_open_saves()
-		KEY_ESCAPE:
-			if side_panel.visible:
-				side_panel.visible = false
+		KEY_ESCAPE, KEY_TAB:
+			if _menu_open():
+				if menu_panel.trading:
+					menu_panel.choose(0)
+				elif _menu_has("back") or menu_panel.menu.has("gear") or menu_panel.menu.type in ["training", "character", "party", "talk", "companion"]:
+					api.act("back")
+				elif _menu_has("leave"):
+					api.act("leave")
+				elif _menu_has("ok"):
+					api.act("ok")
+				elif key == KEY_ESCAPE:
+					front.show_pause()
+			elif side_panel.visible:
+				side_panel.hide()
 			elif _resting():
 				api.act("stop_rest")
+			elif key == KEY_TAB:
+				_focus_player()
 			elif map.sel_kind != "":
 				map.select("", "")
-			elif _menu_open() and _menu_has("leave"):
-				api.act("leave")
-			elif _menu_open() and _menu_has("ok"):
-				api.act("ok")
-			elif _menu_open() and (menu_panel.menu.has("gear") or menu_panel.menu.type in ["training", "character", "party", "talk", "companion"]):
-				api.act("back")
 			else:
 				front.show_pause()
+		KEY_SPACE:
+			if not _menu_open() and not side_panel.visible and not _resting():
+				_space_since = Time.get_ticks_msec()
+				if player.get("boat") == null and not player.get("captive", false) and (player.get("moving", false) or api.move_pending()):
+					hold = true
+					api.move(map.march_order({"kind": "stop"}))
 		KEY_1:
 			hold = true
 			_toast("暂停（2 继续 · 3 快进）")
@@ -668,22 +722,29 @@ func _unhandled_input(event: InputEvent) -> void:
 			_show_side(tabs.current_tab)
 			log_text.scroll_to_line(max(0, log_text.get_line_count() - 1))
 		KEY_T:
-			# Warband's camp: wait right here, time running on its own; T again (or Esc, or marching off) ends it
-			if _resting():
-				api.act("stop_rest")
-			elif not _menu_open():
-				api.act("camp")
+			_toggle_camp()
 		KEY_HOME:
 			map.fit()
-		KEY_F, KEY_TAB:
-			if state.has("parties") and state.parties.has("player"):
-				map.focus(map.party_world_pos("player"), max(map.zoom, map.close_zoom(3.0)))
-				if follow:
-					map.follow_id = "player"
+		KEY_F:
+			_focus_player()
 		_:
 			handled = false
 	if handled:
 		get_viewport().set_input_as_handled()
+
+
+func _focus_player() -> void:
+	if state.has("parties") and state.parties.has("player"):
+		map.focus(map.party_world_pos("player"), max(map.zoom, map.close_zoom(3.0)))
+		if follow:
+			map.follow_id = "player"
+
+
+func _toggle_camp() -> void:
+	if _menu_open():
+		return
+	side_panel.hide()
+	api.act("stop_rest" if _resting() else "camp")
 
 
 ## The equipment screen (I): a server menu like the others; time stops while it is open.
@@ -728,11 +789,11 @@ func _focus_selection() -> void:
 
 
 func _time_wanted() -> bool:
-	if not connected or _menu_open() or report_popup.visible or settings.visible or front.visible or quest_screen.visible or map_seed < 0:
+	if not connected or _menu_open() or side_panel.visible or report_popup.visible or settings.visible or front.visible or quest_screen.visible or map_seed < 0:
 		return false
 	if _resting():
 		return true                       # waiting in town / at the inn / in camp: time runs on its own
-	var space := Input.is_key_pressed(KEY_SPACE) and not _typing()
+	var space: bool = _space_since >= 0 and Time.get_ticks_msec() - _space_since >= 180 and Input.is_key_pressed(KEY_SPACE) and not _typing() and not api.move_pending()
 	if hold and not space:
 		return false
 	if auto_steps > 0:
@@ -763,14 +824,23 @@ func _process(delta: float) -> void:
 			if map_seed < 0:
 				api.get_map()
 		return
-	map.covered = front.visible or quest_screen.visible or settings.visible or report_popup.visible \
+	if _menu_open():
+		side_panel.hide()
+	dock.visible = not _menu_open() and not _resting()
+	menu_shade.visible = _menu_open()
+	map.covered = _menu_open() or side_panel.visible or front.visible or quest_screen.visible or settings.visible or report_popup.visible \
 		or (menu_panel.gear_screen != null and menu_panel.gear_screen.visible) \
 		or (menu_panel.party_screen != null and menu_panel.party_screen.visible) \
 		or (menu_panel.dialog_screen != null and menu_panel.dialog_screen.visible)
 	var flowing := _time_wanted()
 	map.time_flowing = flowing
 	if flowing:
-		wait_left -= delta
+		if map.has_march():
+			var seconds := float(SPEEDS[speed_idx][1])
+			map.advance_march(delta / seconds)
+			wait_left = (1.0 - map.march_phase) * seconds
+		else:
+			wait_left -= delta
 		if wait_left <= 0.0 and not api.pending():
 			if api.step(1):
 				wait_left = float(SPEEDS[maxi(speed_idx, 3) if _resting() else speed_idx][1])
@@ -791,14 +861,14 @@ func _process(delta: float) -> void:
 			clock_label.text = "⏳ 在%s歇息……时间加速流逝" % where
 		else:
 			clock_label.text = "⛺ 扎营等待……时间加速流逝（T 或 Esc 结束）"
-	elif _menu_open():
+	elif _menu_open() or side_panel.visible:
 		clock_label.text = "⏸ 菜单"
 	elif settings.visible:
 		clock_label.text = "⏸ 设置"
 	elif hold:
 		clock_label.text = "⏸ 已暂停（2 继续 · 3 快进 · 空格等待）"
 	elif flowing:
-		clock_label.text = "▶ 时间流逝 · %s" % SPEEDS[speed_idx][0]
+		clock_label.text = "▶ 时间流逝 · %s · 空格停军" % SPEEDS[speed_idx][0]
 	else:
 		clock_label.text = "⏸ 暂停（左键行军，按住空格等待）"
 	var ms: String = settings.status_text()
@@ -844,6 +914,8 @@ func _capture() -> void:
 
 # ------------------------------------------------------------- network
 func _on_failed(kind: String, message: String) -> void:
+	if kind == "move" and not api.move_pending():
+		map.clear_preview()
 	if kind in ["reset", "reload", "move", "act", "talk", "config", "save", "load", "saves"]:
 		_toast(message)
 		if kind == "talk":
@@ -859,12 +931,33 @@ func _on_failed(kind: String, message: String) -> void:
 func _on_response(kind: String, data: Dictionary) -> void:
 	var t_resp := Time.get_ticks_usec()
 	_on_response_inner(kind, data)
-	if kind == "step" and OS.get_cmdline_user_args().has("--prof"):
-		print("PROF step: net %.1fms parse %.1fms (%d KB) apply %.1fms" % [api.prof.get("net", 0), api.prof.get("parse", 0),
+	if kind in ["step","move"] and OS.get_cmdline_user_args().has("--prof"):
+		print("PROF %s: net %.1fms parse %.1fms (%d KB) apply %.1fms" % [kind, api.prof.get("net", 0), api.prof.get("parse", 0),
 			int(api.prof.get("bytes", 0)) / 1024, (Time.get_ticks_usec() - t_resp) / 1000.0])
 
 
 func _on_response_inner(kind: String, data: Dictionary) -> void:
+	if kind in ["reset", "load"] or (kind == "move" and not api.move_pending()):
+		map.clear_preview()
+	if kind == "move":
+		# A new journey starts immediately. Re-routing mid-stride must not
+		# accelerate the simulation or restart its interpolation clock.
+		if not player.get("moving", false):
+			wait_left = 0.0
+		if data.has("party"):
+			if data.seed != map_seed or data.hour != state.get("hour") or not state.parties.has("player"):
+				api.get_state()
+				return
+			player = data.player
+			map.confirm_move(data.party, data.get("march", []))
+			if not player.get("moving", false) and not api.move_pending():
+				hold = false
+				wait_left = 0.0
+			for ev in data.get("events", []):
+				_handle_event(ev)
+			if side_panel.visible:
+				_refresh_tabs()
+			return
 	if kind == "map":
 		map_seed = int(data.seed)
 		map.set_map(data.map)
@@ -899,7 +992,7 @@ func _on_response_inner(kind: String, data: Dictionary) -> void:
 		report_popup.close()
 		menu_panel.close()
 		if seed != map_seed:
-			api.get_map()
+			api.get_map(kind in ["load", "reset"])
 		map.follow_id = "player"
 	state = data.state
 	var was_creating := bool(player.get("creating", false))
@@ -931,7 +1024,9 @@ func _on_response_inner(kind: String, data: Dictionary) -> void:
 	goods = state.get("goods", {})
 	for ev in data.get("events", []):
 		_handle_event(ev)            # battle reports open from the chronicle's 〔战报〕 link, not by themselves
-	map.set_state(state, float(SPEEDS[speed_idx][1]) * 0.95)
+	map.set_state(state, float(SPEEDS[speed_idx][1]))
+	if data.has("march") or kind in ["state", "reset", "load", "step", "move"] or not player.get("moving", false):
+		map.set_march(data.get("march", []))
 	if kind == "step" and auto_steps > 0:
 		auto_steps -= 1
 	if player.get("menu") != null and str(player.menu.get("type", "")) == "battle":
@@ -1080,7 +1175,7 @@ func _apply_pending_actions() -> void:
 	elif pending_goto != "" and player.get("menu") == null:
 		var v := pending_goto.split(",")
 		pending_goto = ""
-		api.move({"kind": "point", "pos": [float(v[0]), float(v[1])]})
+		api.move(map.march_order({"kind": "point", "pos": [float(v[0]), float(v[1])]}))
 
 
 func _apply_pending_view() -> void:
@@ -1155,7 +1250,8 @@ func _speaker_in_sight(hid: String) -> bool:
 func _refresh_all() -> void:
 	var hour := int(state.hour) % 24
 	time_label.text = "第 %d 天 %02d时" % [int(state.day), hour]
-	_refresh_tabs()
+	if side_panel.visible:
+		_refresh_tabs()
 
 
 func _refresh_tabs() -> void:

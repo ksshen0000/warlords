@@ -145,7 +145,26 @@ func close() -> void:
 	trading = false
 
 
+var _choices: Array[Button] = []
+
+
+func choose(index: int) -> void:
+	if index < 0 or index >= _choices.size():
+		return
+	var button := _choices[index]
+	if button.is_visible_in_tree() and not button.disabled:
+		button.pressed.emit()
+
+
+func _add_choice(button: Button) -> void:
+	_choices.append(button)
+	if _choices.size() <= 9:
+		button.text = "%d　%s" % [_choices.size(), button.text]
+	buttons.add_child(button)
+
+
 func _build_buttons() -> void:
+	_choices.clear()
 	for c in buttons.get_children():
 		c.queue_free()
 	if trading:
@@ -154,7 +173,7 @@ func _build_buttons() -> void:
 		back.pressed.connect(func():
 			trading = false
 			open(menu))
-		buttons.add_child(back)
+		_add_choice(back)
 		return
 	for o in menu.get("options", []):
 		if o.id == "trade":
@@ -164,7 +183,7 @@ func _build_buttons() -> void:
 			tb.pressed.connect(func():
 				trading = true
 				open(menu))
-			buttons.add_child(tb)
+			_add_choice(tb)
 			continue
 		var b := Button.new()
 		b.text = str(o.label)
@@ -185,7 +204,7 @@ func _build_buttons() -> void:
 				data[k] = o[k]
 		var oid: String = o.id
 		b.pressed.connect(func(): action.emit(oid, data))
-		buttons.add_child(b)
+		_add_choice(b)
 		if long_hint and str(o.get("hint", "")) != "":
 			# character creation: describe each choice under its button, M&B style
 			var d := Label.new()

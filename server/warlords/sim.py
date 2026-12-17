@@ -54,7 +54,9 @@ class Simulation:
         npc.hourly(w)
         for p in list(w.parties.values()):
             if p.alive:
-                movement.move(w, p, 1.0)
+                remaining = 1.0 - p.memo.pop("march_spent", 0.0) if p.kind == "player" else 1.0
+                if remaining > 0:
+                    movement.move(w, p, remaining)
         player.after_move(w)
         WF.siege_tick(w)
         WF.raid_tick(w)

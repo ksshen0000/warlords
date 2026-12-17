@@ -176,6 +176,8 @@ class Terrain:
 
     def precompute_flows(self, cache_key: str | None = None) -> None:
         """Compute (or load from disk) the flow field of every registered place."""
+        # Build once at world startup, never on the first click.
+        self._march_edges = [tuple(_road_edges(self, i)) for i in range(NW * NH)]
         path = None
         if cache_key:
             path = os.path.join(os.path.expanduser("~"), ".cache", "warlords", f"flows-v{CACHE_VERSION}-{_fingerprint()}-{cache_key}.pkl")
@@ -829,7 +831,34 @@ def _place_sites(t: Terrain, rng: random.Random) -> None:
     t.sites = {"fortified": fortified, "villages": villages, "hideouts": hideouts}
 
 
+def _road_edges(t: Terrain, i: int, goal: int = -1):
+    """Outgoing point-to-point costs. Road construction can enter a blocked endpoint."""
+    cx, cy = i % NW, i // NW
+    for dx, dy, w in _N8:
+        nx, ny = cx + dx, cy + dy
+        if not (0 <= nx < NW and 0 <= ny < NH):
+            continue
+        j = ny * NW + nx
+        sp = t.speed[j]
+        if sp <= 0 and j != goal:
+            continue
+        if dx and dy and t.speed[cy * NW + nx] <= 0 and t.speed[ny * NW + cx] <= 0:
+            continue                 # no slipping diagonally between two blocked cells (a river line)
+        if t.is_road[j]:
+            cost = w * 0.45
+        else:
+            cost = w / max(sp, 0.2)
+            if t.ferry[j]:
+                cost += 6.0          # waiting for the boats
+            elif sp <= D.RIVER_SPEED:
+                cost *= 3.0          # bridges are expensive: cross rivers rarely
+        yield j, cost
+
+
 def _astar(t: Terrain, a: int, b: int) -> list[int]:
+    # Only use the static graph once generation has finished laying roads.
+    edges = getattr(t, "_march_edges", None) if t.speed[b] > 0 else None
+    closed = bytearray(NW * NH)
     bx, by = b % NW, b // NW
     g = {a: 0.0}
     prev = {}
@@ -838,31 +867,18 @@ def _astar(t: Terrain, a: int, b: int) -> list[int]:
         _f, i = heapq.heappop(pq)
         if i == b:
             break
-        cx, cy = i % NW, i // NW
+        if closed[i]:
+            continue
+        closed[i] = 1
         gi = g[i]
-        for dx, dy, w in _N8:
-            nx, ny = cx + dx, cy + dy
-            if not (0 <= nx < NW and 0 <= ny < NH):
+        for j, cost in (edges[i] if edges else _road_edges(t, i, b)):
+            if closed[j]:
                 continue
-            j = ny * NW + nx
-            sp = t.speed[j]
-            if sp <= 0 and j != b:
-                continue
-            if dx and dy and t.speed[cy * NW + nx] <= 0 and t.speed[ny * NW + cx] <= 0:
-                continue                 # no slipping diagonally between two blocked cells (a river line)
-            if t.is_road[j]:
-                cost = w * 0.45
-            else:
-                cost = w / max(sp, 0.2)
-                if t.ferry[j]:
-                    cost += 6.0          # waiting for the boats
-                elif sp <= D.RIVER_SPEED:
-                    cost *= 3.0          # bridges are expensive: cross rivers rarely
             ng = gi + cost
             if ng < g.get(j, INF):
                 g[j] = ng
                 prev[j] = i
-                h = math.hypot(nx - bx, ny - by) * 0.45
+                h = math.hypot(j % NW - bx, j // NW - by) * 0.45
                 heapq.heappush(pq, (ng + h, j))
     if b not in prev and a != b:
         return []

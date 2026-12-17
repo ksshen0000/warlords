@@ -278,6 +278,24 @@ class World:
     def map_dict(self) -> dict:
         return self.terrain.to_client()
 
+    def party_dict(self, p: Party) -> dict:
+        tgt = None
+        if p.target:
+            tgt = p.target.get("pos")
+            if p.target["kind"] == "place":
+                tgt = self.terrain.places.get(p.target["id"])
+            elif p.target["kind"] == "party" and p.target["id"] in self.parties:
+                tgt = self.parties[p.target["id"]].pos
+        return {"id": p.id, "kind": p.kind, "name": p.name, "side": self.side_of(p),
+                "faction": p.faction, "hero": p.hero, "owner": p.owner, "home": p.home,
+                "contract": p.contract, "pos": [round(p.pos[0], 1), round(p.pos[1], 1)],
+                "size": T.healthy(p.troops), "wounded": T.wounded(p.troops),
+                "power": round(self.party_power(p)), "troops": T.to_list(p.troops),
+                "prisoners": sum(p.prisoners.values()), "gold": round(p.gold),
+                "cargo": {k: v for k, v in p.cargo.items() if v}, "mode": p.mode,
+                "order": p.order, "target_pos": tgt, "inside": p.inside, "army": p.army,
+                "speed": round(party_speed(self, p) * 24), "boat": bool(p.memo.get("boat"))}
+
     def to_dict(self) -> dict:
         def kingdom(k: Kingdom):
             return {"id": k.id, "name": k.name, "color": k.color, "culture": k.culture, "ruler": k.ruler,
@@ -292,24 +310,6 @@ class World:
                     "memory": h.memory[-8:], "party": h.party, "captive_of": h.captive_of,
                     "captive_at": h.captive_at, "captive_days": h.captive_days,
                     "caravans": h.caravans, "last_speech": h.last_speech}
-
-        def party(p: Party):
-            tgt = None
-            if p.target:
-                tgt = p.target.get("pos")
-                if p.target["kind"] == "place":
-                    tgt = self.terrain.places.get(p.target["id"])
-                elif p.target["kind"] == "party" and p.target["id"] in self.parties:
-                    tgt = self.parties[p.target["id"]].pos
-            return {"id": p.id, "kind": p.kind, "name": p.name, "side": self.side_of(p),
-                    "faction": p.faction, "hero": p.hero, "owner": p.owner, "home": p.home,
-                    "contract": p.contract, "pos": [round(p.pos[0], 1), round(p.pos[1], 1)],
-                    "size": T.healthy(p.troops), "wounded": T.wounded(p.troops),
-                    "power": round(self.party_power(p)), "troops": T.to_list(p.troops),
-                    "prisoners": sum(p.prisoners.values()), "gold": round(p.gold),
-                    "cargo": {k: v for k, v in p.cargo.items() if v}, "mode": p.mode,
-                    "order": p.order, "target_pos": tgt, "inside": p.inside, "army": p.army,
-                    "speed": round(party_speed(self, p) * 24), "boat": bool(p.memo.get("boat"))}
 
         def settlement(s: Settlement):
             d = {"id": s.id, "name": s.name, "kind": s.kind, "pos": s.pos, "culture": s.culture,
@@ -329,7 +329,7 @@ class World:
             "seed": self.seed, "hour": self.hour, "day": self.day,
             "kingdoms": {k: kingdom(v) for k, v in self.kingdoms.items()},
             "heroes": {k: hero(v) for k, v in self.heroes.items()},
-            "parties": {k: party(v) for k, v in self.parties.items() if v.alive},
+            "parties": {k: self.party_dict(v) for k, v in self.parties.items() if v.alive},
             "settlements": {k: settlement(v) for k, v in self.settlements.items()},
             "armies": {k: vars(v) for k, v in self.armies.items()},
             "decisions": {k: vars(v) for k, v in self.decisions.items()
